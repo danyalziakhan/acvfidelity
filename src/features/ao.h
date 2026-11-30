@@ -41,9 +41,12 @@ enum ao_param
     AO_SKY,
     AO_CONTACT,
     AO_SKY_NIGHT,
-    // The AO shader again: the method (0 horizon-based, the game's; 1 visibility bitmask) and the bitmask thickness.
+    // The AO shader again. Method 0 is the game's horizon-based AO and 1 the visibility bitmask. Then the bitmask
+    // thickness and its cap per distance. The cap makes a sample's thickness min(thickness, k |d|). 0 leaves the
+    // shader unchanged.
     AO_METHOD,
     AO_THICKNESS,
+    AO_THICK_PER_DIST,
     AO_PARAMS
 };
 const int AO_LIGHT_FIRST = AO_BOUNCE;
@@ -52,7 +55,7 @@ extern const float AO_PRESET_VALUES[PRESETS][AO_PARAMS];
 // The window's order, in groups: look, light in shade, quality, shape of the shade. The settings not shown in the
 // window follow.
 const int AO_ORDER[AO_PARAMS] = {
-    AO_STRENGTH,     AO_RADIUS,      AO_METHOD,        AO_THICKNESS,  AO_BOUNCE,      // look
+    AO_STRENGTH,     AO_RADIUS,      AO_METHOD,        AO_THICKNESS,  AO_THICK_PER_DIST, AO_BOUNCE, // look
     AO_SKY,          AO_SKY_NIGHT,   AO_SUN,           AO_BLEND,                      // light in shade
     AO_DIRECTIONS,   AO_STEPS,       AO_SPREAD,        AO_MAX_PIXELS, AO_MAX_DISTANCE, // quality
     AO_FALLOFF_START, AO_THIN_COMPENSATION, AO_MIN_OFFSET, AO_MIN_VISIBILITY, // shape
@@ -68,7 +71,7 @@ void ao_set(const float values[AO_PARAMS]);
 bool ao_ready();
 // The window's text for a setting's value (the method's names), or nullptr for the plain number.
 const char *ao_value_name(const param_def &def, float value);
-// For a setting the method doesn't use at these values (Bitmask thickness with horizon-based): the window greys it
-// out with this note. nullptr when it is in use.
+// For a setting the method doesn't use at these values, such as Bitmask thickness with horizon-based. The window
+// grays it out with this note. nullptr when it is in use.
 const char *ao_inactive_note(int param, const float values[AO_PARAMS]);
 

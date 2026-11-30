@@ -8,7 +8,7 @@
 // buffer reads. Each becomes a literal. No-ops pad it to keep the code size.
 // In the blurs the neighbor offsets and the depth weight are literals already.
 //
-// Sample spread, min offset, min visibility and thin compensation follow ideas from Intel's XeGTAO
+// Sample spread, min offset, min visibility and far occluder fade follow ideas from Intel's XeGTAO
 // (https://github.com/GameTechDev/XeGTAO) and BaBa's XeGTAO for ReShade
 // (https://github.com/BarbatosAWLS/Reshade-Shaders/blob/main/Shaders/BaBa_XeGTAO.fx).
 //
@@ -310,12 +310,11 @@ bool make_blur_copy(std::vector<uint8_t> &code, const blur_desc &blur, const flo
 // ---------------------------------------------------------------------------------------------------------------
 // Visibility bitmask AO. The per-side horizon max becomes one 32-sector mask per slice (the paper
 // "Screen Space Indirect Lighting with Visibility Bitmask").
-// Each sample marks the sectors between its front angle and its back angle: the sample pushed back by the
-// thickness along the view direction. Sectors follow the game's own cosine integral (gtao weighting), so a solid
-// occluder gives exactly the game's GTAO. Both ends of a range round to the nearest sector boundary.
+// Each sample marks the sectors between its front angle and its back angle. The back angle is the sample pushed
+// back by the thickness along the view direction. Sectors follow the game's own cosine integral (gtao weighting).
+// A solid occluder then gives exactly the game's GTAO. Both ends of a range round to the nearest sector boundary.
 // Every object counts as deep as Bitmask thickness. Light passes behind thinner things such as grass blades.
-// The tables are generated from the lab's bitmask generator. The copies here are byte-identical to its builds.
-// Value slots are written with lit(), which rounds through "%.9g" like the lab's assembler.
+// The tables are assembled shader tokens. lit() writes value slots rounded through "%.9g" like the assembler.
 // ---------------------------------------------------------------------------------------------------------------
 // Slice start, gtao weighting: the normal projection and the mapping terms.
 const uint32_t BM_SETUP[333] = {
@@ -426,6 +425,20 @@ const uint32_t BM_BACK[39] = {
     0x0010002a, 0x00000008, 0x07000038, 0x00100022, 0x00000005, 0x0010001a, 0x00000005, 0x0010002a, 0x00000008,
 };
 const int BM_BACK_SLOTS[3] = {8, 15, 17};
+// Bitmask thickness per distance: each sample counts as at most k times
+// its distance |d| deep, t' = min(t, k |d|). A grass stem 3 cm from the pixel doesn't mark sectors down to the
+// hemisphere's edge. Occluders farther than t / k keep the full thickness.
+// The back cosine for t' (slots: k, t). r10.xy, so dcl_temps 11.
+const uint32_t BM_BACK_K[69] = {
+    0x07000038, 0x00100012, 0x0000000a, 0x0010003a, 0x00000004, 0x00004001, 0x40a00000, 0x07000033, 0x00100012, 0x0000000a,
+    0x0010000a, 0x0000000a, 0x00004001, 0x40400000, 0x0a000032, 0x00100022, 0x00000005, 0x0010000a, 0x00000005, 0x0010003a,
+    0x00000004, 0x8010000a, 0x00000041, 0x0000000a, 0x07000038, 0x00100022, 0x0000000a, 0x0010000a, 0x0000000a, 0x0010000a,
+    0x0000000a, 0x07000038, 0x00100042, 0x00000008, 0x0010001a, 0x00000005, 0x0010000a, 0x0000000a, 0x0a000032, 0x00100042,
+    0x00000008, 0x0010002a, 0x00000008, 0x00004001, 0xc0000000, 0x8010001a, 0x00000041, 0x0000000a, 0x09000032, 0x00100042,
+    0x00000008, 0x0010003a, 0x00000004, 0x0010003a, 0x00000004, 0x0010002a, 0x00000008, 0x05000044, 0x00100042, 0x00000008,
+    0x0010002a, 0x00000008, 0x07000038, 0x00100022, 0x00000005, 0x0010001a, 0x00000005, 0x0010002a, 0x00000008,
+};
+const int BM_BACK_K_SLOTS[2] = {6, 13}; // k, t
 // Game, side 0: mad c - 2w, max r7.y.
 const uint32_t BM_GAME_MARK[17] = {
     0x0a000032, 0x00100082, 0x00000004, 0x8010003a, 0x00000041, 0x00000004, 0x00004001, 0x40000000, 0x0010000a, 0x00000005,
@@ -509,6 +522,8 @@ template <size_t N> void append(std::vector<uint32_t> &out, const uint32_t (&tok
 bool make_ao_copy(std::vector<uint8_t> &code, const float *v)
 {
     const bool bitmask = v[AO_METHOD] >= 0.5f;
+    // Bitmask thickness per distance: k in t' = min(t, k |d|), 0 off.
+    const float per_distance = v[AO_THICK_PER_DIST];
     const float pi = 3.14159265358979f;
     if (read_u32(code, AT_SLICES) != 2 || read_u32(code, AT_SLICE_ANGLE) != bits(pi / 2.0f) ||
         read_u32(code, AT_STEPS) != 5 || read_u32(code, AT_STEP_SCALE) != bits(0.2f) ||
@@ -605,16 +620,25 @@ bool make_ao_copy(std::vector<uint8_t> &code, const float *v)
         }
         if (bitmask)
         {
-            // Right after the divide, ahead of thin compensation (inserted at the same place just above): the
-            // back cosine.
+            // The back cosine goes right after the divide. Far occluder fade goes in at the same place above, so
+            // this lands ahead of it.
             if (memcmp(code.data() + AT_DISTANCE[k], BM_GAME_DIV, sizeof(BM_GAME_DIV)) != 0)
                 return false;
             const double t = v[AO_THICKNESS];
             std::vector<uint32_t> after;
-            append(after, BM_BACK);
-            after[BM_BACK_SLOTS[0]] = bits(lit(-t));
-            after[BM_BACK_SLOTS[1]] = bits(lit(-2 * t));
-            after[BM_BACK_SLOTS[2]] = bits(lit(-t * t));
+            if (per_distance > 0.0f)
+            {
+                append(after, BM_BACK_K);
+                after[BM_BACK_K_SLOTS[0]] = bits(lit(per_distance));
+                after[BM_BACK_K_SLOTS[1]] = bits(lit(t));
+            }
+            else
+            {
+                append(after, BM_BACK);
+                after[BM_BACK_SLOTS[0]] = bits(lit(-t));
+                after[BM_BACK_SLOTS[1]] = bits(lit(-2 * t));
+                after[BM_BACK_SLOTS[2]] = bits(lit(-t * t));
+            }
             if (!dxbc_insert(code, AT_DISTANCE[k] + sizeof(BM_GAME_DIV), after.data(), after.size()))
                 return false;
         }
@@ -647,14 +671,18 @@ bool make_ao_copy(std::vector<uint8_t> &code, const float *v)
     }
     if (bitmask)
     {
-        // mov r7.yzw, l(0, -1000, -1000, 0) becomes the slice setup: the normal projection moves ahead of the
-        // steps (the sectors are laid out around it), the mapping terms, a clear mask and step counter.
+        // mov r7.yzw, l(0, -1000, -1000, 0) becomes the slice setup. The normal projection moves ahead of the
+        // steps because the sectors are laid out around it. The mapping terms, a clear mask and the step counter
+        // follow.
         if (memcmp(code.data() + AT_DIRECTION_START, DIRECTION_START, sizeof(DIRECTION_START)) != 0)
             return false;
         std::vector<uint32_t> setup;
         append(setup, BM_SETUP);
         append(setup, BM_SETUP_END);
         if (!replace_tokens(code, AT_DIRECTION_START, std::size(DIRECTION_START), setup))
+            return false;
+        // The cap per distance uses r10.
+        if (per_distance > 0.0f && !dxbc_set_temps(code, 11))
             return false;
     }
     update_checksum(code);
@@ -852,7 +880,7 @@ void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
 }
 } // namespace
 
-// GPU time grows with directions x steps and with the radius. Measured at 1920x1200 on the test PC in a forest:
+// GPU time grows with directions x steps and with the radius. Measured at 1920x1200 in a forest:
 // Game 0.13 ms. Fidelity I about 0.33 ms. Fidelity II about 0.75 ms. Fidelity III about 1.3 ms.
 const param_def AO_DEFS[AO_PARAMS] = {
     {"Directions", "Directions", "How many directions each pixel checks for shade. The game uses 2.\n"
@@ -879,8 +907,8 @@ const param_def AO_DEFS[AO_PARAMS] = {
     {"MaxRadius", "Max radius", "Keeps shade right in front of the camera from getting too wide.\n"
      "The game uses 128.",
      128, 128, 512, "%.0f px", false, true, false},
-    {"MaxDistance", "Max distance", "No shade beyond this many meters. It fades out over the last eighth.\n"
-     "The game uses 256. Far trees and hills keep some shade up to 1024.",
+    {"MaxDistance", "Max distance", "How far away AO still shades. The game uses 256 m.\n"
+     "Far trees and hills keep their shade up to 1024 m.",
      256, 32, 1024, "%.0f m", false, true, false},
     {"SampleSpread", "Sample spread", "How the steps spread out from each pixel. The game uses 1 for even spacing.\n"
      "Higher places more of them close by where contact shade forms.",
@@ -891,11 +919,11 @@ const param_def AO_DEFS[AO_PARAMS] = {
     {"MinVisibility", "Min visibility", "Limits how dark shade can get. The game uses 0.\n"
      "It prevents pitch black spots in tight gaps.",
      0, 0, 0.2f, "%.2f", false, false, false},
-    {"FarOccluderFade", "Far occluder fade", "Occluders far behind a surface count less. The game uses 0.",
+    {"FarOccluderFade", "Far occluder fade", "Occluders far behind a surface count less. The game uses 0.\n"
+     "It reduces the haze grass and leaves put on open ground and snow.",
      0, 0, 8, "%.1f", false, false, false},
     {"BlurWidth", "Blur width", "How much the AO is smoothed. The game uses 1.\n"
-     "Below 1 the blur is lighter and keeps finer shading. 0 turns it off.\n"
-     "Above 1 it reaches farther. Smoother but softer.",
+     "Below 1 it keeps finer shade and 0 turns it off. Above 1 it is smoother but softer.",
      1, 0, 4, "%.2f", false, false, false},
     {"BlurDepth", "Blur edge", "How sharply depth differences stop the blur at edges. The game uses 40.\n"
      "Lower blurs across edges and adds halos. Higher keeps edges crisp.",
@@ -903,39 +931,43 @@ const param_def AO_DEFS[AO_PARAMS] = {
     {"BlurNormal", "Blur normal edge", "How sharply changes in surface direction stop the blur. The game uses 4.\n"
      "Higher keeps creases and corners crisp. Lower blurs across them.",
      4, 0.5f, 32, "%.1f", false, true, false},
-    {"BounceLight", "Bounce light", "Raises the game's ambient light in shade. 1 is the game's.",
+    {"BounceLight", "Bounce light", "Raises the game's ambient light in shade. The game uses 1.",
      1, 0.5f, 3, "%.2f", false, false, false},
-    {"SunlightOcclusion", "Sunlight occlusion", "Lets AO dim sunlight where it is strong: plant bases, gaps between\n"
-     "stones. 0 is the game's.",
+    {"SunlightOcclusion", "Sunlight occlusion", "Lets AO dim sunlight at plant bases and in gaps between stones.\n"
+     "The game uses 0 and keeps AO out of sunlight.",
      0, 0, 1, "%.2f", false, false, false},
-    {"SunlightCurve", "Sunlight occlusion curve", "The power on the AO in sunlight occlusion. Higher keeps it to deep\n"
-     "creases and leaves soft shade alone. 3 is the default.",
+    {"SunlightCurve", "Sunlight occlusion curve", "The power on the AO in Sunlight occlusion. The default is 3.\n"
+     "Higher keeps it to deep creases and leaves soft shade alone.",
      3, 1, 8, "%.1f", false, false, true},
     {"BakedShadeBlend", "Baked shade blend", "Combines AO with the material's own baked shade instead of keeping only\n"
-     "the darker one. 0 is the game's.",
+     "the darker one. The game uses 0.",
      0, 0, 1, "%.2f", false, false, false},
-    {"SkyLightDay", "Sky light (day)", "Strength of the sky's light in shade by day. 1 is the game's.\n"
+    {"SkyLightDay", "Sky light (day)", "Strength of the sky's light in shade by day. The game uses 1.\n"
      "It fades to the night value at dusk.",
      1, 0.5f, 2, "%.2f", false, false, false},
-    {"ContactShadow", "Contact shadow strength", "How dark the game's contact shadows get. 1 is the game's.",
+    {"ContactShadow", "Contact shadow strength", "How dark the game's contact shadows get. The game uses 1.",
      1, 0, 2, "%.2f", false, false, true},
-    {"SkyLightNight", "Sky light (night)", "Strength of the sky's light in shade at night. 1 is the game's.",
+    {"SkyLightNight", "Sky light (night)", "Strength of the sky's light in shade at night. The game uses 1.",
      1, 0.5f, 2, "%.2f", false, false, false},
     {"Method", "Method", "Horizon-based is the game's own AO. Visibility bitmask lets light pass behind thin things\n"
      "like grass and poles. They cast fewer halos.",
      0, 0, 1, "%.0f", true, false, false},
-    {"BitmaskThickness", "Bitmask thickness", "How thick objects count as with Visibility bitmask.\n"
-     "Thinner lets light pass behind grass: fewer halos, lighter shade.",
+    {"BitmaskThickness", "Bitmask thickness", "How thick objects are taken to be with Visibility bitmask.\n"
+     "Thinner lets light pass behind grass and leaves fewer halos.",
      0.1f, 0.02f, 1, "%.3f m", false, true, false},
+    {"BitmaskThicknessPerDistance", "Bitmask thickness per distance",
+     "Near objects count as thinner: at most this many times their distance from the shaded spot.\n"
+     "Lower lets light into dense grass and bushes. 0 is off.",
+     0, 0, 4, "%.2f", false, false, false},
 };
 
 // Lighting: bounce, sunlight occlusion, its curve, baked shade blend, sky light by day, contact shadow strength,
-// sky light at night, then the method and the bitmask thickness.
+// sky light at night, then the method, the bitmask thickness and its cap per distance.
 const float AO_PRESET_VALUES[PRESETS][AO_PARAMS] = {
-    {2, 5, 100, 2, 0.5f, 1, 5, 128, 256, 1, 0, 0, 0, 1, 40, 4, 1, 0, 3, 0, 1, 1, 1, 0, 0.1f},
-    {3, 10, 100, 2, 0.67f, 1, 5, 213, 512, 1.4f, 1.3f, 0.03f, 1.5f, 0.5f, 40, 8, 1.15f, 0.27f, 3, 0.75f, 1.07f, 1, 0.9f, 1, 0.45f},
-    {4, 20, 100, 2, 0.83f, 1, 5, 299, 768, 1.4f, 1.3f, 0.03f, 1.5f, 0.5f, 40, 8, 1.30f, 0.32f, 3, 0.75f, 1.13f, 1, 0.8f, 1, 0.4f},
-    {5, 30, 100, 2, 1.0f, 1, 5, 384, 1024, 1.4f, 1.3f, 0.03f, 1.5f, 0.5f, 40, 8, 1.45f, 0.38f, 3, 0.75f, 1.2f, 1, 0.7f, 1, 0.35f},
+    {2, 5, 100, 2, 0.5f, 1, 5, 128, 256, 1, 0, 0, 0, 1, 40, 4, 1, 0, 3, 0, 1, 1, 1, 0, 0.1f, 0},
+    {3, 10, 100, 2, 0.67f, 1, 5, 213, 512, 2.2f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.12f, 0.27f, 3, 0.75f, 1.12f, 1, 1, 1, 0.45f, 0.95f},
+    {4, 20, 100, 2, 0.83f, 1, 5, 299, 768, 1.8f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.17f, 0.32f, 3, 0.75f, 1.20f, 1, 1, 1, 0.4f, 0.85f},
+    {5, 30, 100, 2, 1.0f, 1, 5, 384, 1024, 1.8f, 1.3f, 0.03f, 0.75f, 0.15f, 40, 16, 1.20f, 0.38f, 3, 0.75f, 1.24f, 1, 1, 1, 0.35f, 0.75f},
 };
 
 void ao_register()
@@ -995,7 +1027,7 @@ const char *ao_value_name(const param_def &def, float value)
 const char *ao_inactive_note(int param, const float values[AO_PARAMS])
 {
     const bool bitmask = values[AO_METHOD] >= 0.5f;
-    if (param == AO_THICKNESS && !bitmask)
+    if ((param == AO_THICKNESS || param == AO_THICK_PER_DIST) && !bitmask)
         return "Used with Visibility bitmask.";
     return nullptr;
 }

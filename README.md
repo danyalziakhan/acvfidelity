@@ -1,30 +1,30 @@
 # ACV Fidelity
 
 ReShade add-on that takes Assassin's Creed Valhalla's graphics past the game's highest settings. It covers level
-of detail, ambient occlusion, reflections and indirect lighting. It works inside the game's own renderer and
+of detail, ambient occlusion, indirect lighting, sun shadows and reflections. It works inside the game's own renderer and
 changes the game's own shaders. The game's art direction is kept.
 
 ## What it does
 
-- **Level of detail.** Objects such as buildings and rocks keep their detailed models farther away. Foliage
-  and the clutter near you get their own distances too. Grass, flowers and small plants appear much farther
-  out instead of ending in flat terrain. A shorter fade makes the switch between detail levels less visible.
-- **Ambient occlusion.** The game's ambient occlusion with more directions and steps. Contact shade under
-  objects and in corners is fuller and steadier. The Fidelity presets use a visibility bitmask. Light passes
-  behind grass and thin plants, so they leave fewer dark halos. Shade indoors is slightly lighter. The haze thin
-  things leave over open ground and snow is reduced. The shade also reaches sunlit spots such as plant
-  bases and gaps between stones. More light bounces into shade. Sky light is a little stronger by day and a
-  little weaker at night. Far trees and hills keep their shade up to 1 km.
-- **Screen-space reflections (Water).** The game's reflections on water. More steps
-  along each ray reflect thin things such as reeds and posts sharper. Calmer water reflects objects more
-  clearly. The Fidelity presets trace reflections at three quarters or full resolution instead of half. A smooth
-  upscale removes the steps along reflected edges. Reflections no longer trail behind while the camera moves.
-  Reflections of things on screen no longer fade out early when the camera looks down at water.
-- **Screen-space reflections (Surfaces).** Glossy surfaces such as wet stone, metal and polished wood reflect
-  what is around them on screen. Where that isn't on screen the game's own reflection stays. Surfaces that have
-  no reflection in the game are left alone.
-- **Indirect lighting.** Light from nearby surfaces bounces into shade and takes on their color. It uses the same
-  view of the surroundings as the shade itself. So the two match.
+- **Level of detail.** Buildings, rocks and trees keep their detailed models farther away. Foliage and nearby
+  clutter get their own distances. Grass and small plants reach much farther instead of ending in bare terrain.
+  A shorter fade hides the switch between detail levels.
+- **Ambient occlusion.** Contact shade under objects and in corners is fuller and steadier. In the Fidelity presets
+  light passes behind grass and thin plants, so they leave fewer dark halos. Shade also reaches sunlit spots such
+  as plant bases and gaps between stones. Far trees and hills keep their shade up to 1 km.
+- **Indirect lighting.** Light bounces from nearby surfaces into shade and takes on their color. It matches the
+  ambient occlusion, because both see the same surroundings.
+- **Screen-space shadows.** They add the sun shadows the game's shadow maps miss. Contact shadows stay sharp where
+  things touch, like a rope on planks. Distant shadows give far trees and terrain their shade. They only darken
+  sunlight, never the shade itself.
+- **Screen-space reflections (Surfaces).** Wet stone, metal and polished wood reflect what is around them on
+  screen. Where that isn't on screen, the game's own reflection stays. Specular occlusion darkens reflections in
+  covered spots such as the inside of a bowl.
+- **Screen-space reflections (Water).** Reeds, posts and other thin things reflect sharper. Far water looks less
+  milky and keeps its reflection at low angles. The Fidelity presets trace at a higher resolution, and
+  a smooth upscale removes the steps along reflected edges. Reflections don't trail behind when the camera moves.
+  When a reflection leaves the screen, the water shows what the camera saw there before instead of a hazy sky.
+  The idea is inspired by radiance caching.
 
 Each one has presets: Game, Fidelity I, Fidelity II and Fidelity III. Game is the game's own look. Fidelity II is the
 default.
@@ -50,7 +50,7 @@ Open the ReShade overlay to find the **ACV Fidelity** window. Every change appli
 needed.
 
 The **Preset** below the toggle key sets every section at once. It shows Custom when the sections differ. The
-sections start folded. Click a section's name to open it. Settings that don't apply right now are greyed out.
+sections start folded. Click a section's name to open it. Settings that don't apply right now are grayed out.
 
 ![The ACV Fidelity window with the sections folded](nexus/1-window.png)
 
@@ -59,12 +59,12 @@ sections start folded. Click a section's name to open it. Settings that don't ap
 | Preset | Detail distance | Clutter | Objects | Foliage | Streaming distance | Model fade |
 |---|---|---|---|---|---|---|
 | Game | 1.0x | 1.0x | 1.0x | 1.0x | 1.0x | 0.50 s |
-| Fidelity I | 1.5x | 2.0x | 1.67x | 1.67x | 2.0x | 0.40 s |
-| Fidelity II | 2.0x | 3.0x | 2.33x | 2.33x | 2.0x | 0.30 s |
-| Fidelity III | 2.5x | 4.0x | 3.0x | 3.0x | 2.0x | 0.20 s |
+| Fidelity I | 1.5x | 2.5x | 1.67x | 1.67x | 2.0x | 0.40 s |
+| Fidelity II | 2.0x | 3.75x | 2.33x | 2.33x | 2.0x | 0.30 s |
+| Fidelity III | 2.5x | 5.0x | 3.0x | 3.0x | 2.0x | 0.20 s |
 
 - **Detail distance** is how far away objects keep their detailed models. Up to 2.5x.
-- **Clutter distance** is how far out grass and small plants appear and how detailed they stay. Up to 4.0x.
+- **Clutter distance** is how far out grass and small plants appear and how detailed they stay. Up to 5.0x.
   Grass follows it.
 - **Objects distance** adds to the detail distance for rocks, props, bushes and some trees. Up to 3.0x.
 - **Foliage distance** adds to it for the leaves and branches of trees and large plants. Up to 3.0x.
@@ -73,23 +73,28 @@ sections start folded. Click a section's name to open it. Settings that don't ap
 - **Model fade** is how long a model takes to blend into its next level of detail. A shorter fade makes the
   switch less noticeable.
 - During loading screens, fast travel and respawns the game's own detail is used. Detail rises back to the
-  settings in about 3 seconds after loading ends.
-- Riding, loading screens, the map and menus never lower the detail. When the raven flies up fast, detail fades
-  to the Fidelity I values over about 6 seconds. It stays there while the camera is in the air and goes back up
-  after landing. Higher values in fast raven climbs broke geometry and crashed the GPU in testing.
+  settings in about 2 seconds after loading ends.
+- Riding, the map and menus never lower the detail.
+- During raven flights high above the ground, clutter and grass distance ease to 3.0x and return after landing.
+- Above the game's detail, object records get memory of their own so geometry doesn't break. This uses about
+  450 MB more video memory. SeparateObjectMemory=0 under [LevelOfDetail] shares the memory as the game does. It
+  is meant for troubleshooting only.
+- The game's object lists and pools are raised at start so high detail doesn't drop objects. In acvfidelity.ini,
+  RaiseLimits=0 under [LevelOfDetail] keeps the game's own limits. It is meant for troubleshooting only.
 
 **Ambient occlusion**
 
 | Preset | Method | Bitmask thickness | Bounce light | Sky light day / night | Sunlight occlusion | Directions x steps | Max radius | Max distance | Falloff start |
 |---|---|---|---|---|---|---|---|---|---|
 | Game | Horizon-based | - | 1.00 | 1.00 / 1.00 | 0 | 2 x 5 | 128 px | 256 m | 0.50 |
-| Fidelity I | Visibility bitmask | 0.45 m | 1.15 | 1.07 / 0.90 | 0.27 | 3 x 10 | 213 px | 512 m | 0.67 |
-| Fidelity II | Visibility bitmask | 0.40 m | 1.30 | 1.13 / 0.80 | 0.32 | 4 x 20 | 299 px | 768 m | 0.83 |
-| Fidelity III | Visibility bitmask | 0.35 m | 1.45 | 1.20 / 0.70 | 0.38 | 5 x 30 | 384 px | 1024 m | 1.00 |
+| Fidelity I | Visibility bitmask | 0.45 m | 1.12 | 1.12 / 1.00 | 0.27 | 3 x 10 | 213 px | 512 m | 0.67 |
+| Fidelity II | Visibility bitmask | 0.40 m | 1.17 | 1.20 / 1.00 | 0.32 | 4 x 20 | 299 px | 768 m | 0.83 |
+| Fidelity III | Visibility bitmask | 0.35 m | 1.20 | 1.24 / 1.00 | 0.38 | 5 x 30 | 384 px | 1024 m | 1.00 |
 
-Every Fidelity preset uses Baked shade blend 0.75, Blur width 0.5 and Blur normal edge 8. They also share Sample
-spread 1.4, Far occluder fade 1.5, Min offset 1.3 px and Min visibility 0.03. Strength and Radius stay at the
-game's values.
+Sample spread is 2.2 in Fidelity I and 1.8 in II and III. Far occluder fade is 0 in Fidelity I and II and 0.75 in
+III. Bitmask thickness per distance is 0.95 in Fidelity I, 0.85 in II and 0.75 in III. Every Fidelity preset uses Baked
+shade blend 0.75, Blur width 0.15, Blur normal edge 16, Min offset 1.3 px and Min visibility 0.03. Strength and Radius
+stay at the game's values.
 
 - **Strength** sets how dark the shade gets. It shows most in shade and indoors.
 - **Radius** is how far from each pixel occlusion is looked for. Larger fills deep recesses but can add dark
@@ -98,7 +103,10 @@ game's values.
   behind thin things such as grass and poles. They cast fewer halos.
 - **Bitmask thickness** is how thick objects are taken to be with Visibility bitmask. Thinner lets light reach
   behind grass and thin plants. That gives fewer halos and slightly lighter shade. Thicker darkens more around
-  everything. It is greyed out with Horizon-based.
+  everything. It is grayed out with Horizon-based.
+- **Bitmask thickness per distance** makes things close to a pixel count as thinner: at most this many times their
+  distance from it. Lower lets light into the dark cores of grass clumps and bushes. 0 turns it off. It is grayed
+  out with Horizon-based.
 - **Bounce light** raises the game's ambient light in shade.
 - **Sky light (day)** and **Sky light (night)** set the sky's light in shade. The add-on reads how bright the
   sky is and blends between the two at dusk and dawn.
@@ -122,39 +130,48 @@ game's values.
 - **Min offset** keeps the first step off the pixel itself so surfaces don't shade themselves.
 - **Min visibility** limits how dark shade can get. It prevents pitch black spots in tight gaps.
 
-**Screen-space reflections (Water)**
+**Indirect lighting**
 
-| Preset | Smoothing | Edge reach | Reflection angle | Steps | Hit refinement | Thickness | Far thickness | Jitter | Resolution | Smooth upscale | Softening |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| Game | 0.70 | 0.70 | 35° | 128 | 0 | 2.0 | 0.018 | 1.50 | Half | 0 | 0 |
-| Fidelity I | 0.75 | 0.78 | 43° | 512 | 2 | 1.6 | 0.013 | 1.25 | Three quarters | 0.33 | 0.17 |
-| Fidelity II | 0.80 | 0.87 | 52° | 1024 | 3 | 1.3 | 0.009 | 1.00 | Three quarters | 0.67 | 0.33 |
-| Fidelity III | 0.85 | 0.95 | 60° | 4096 | 4 | 1.0 | 0.005 | 0.50 | Full | - | - |
+| Preset | Strength | Radius | Directions x steps |
+|---|---|---|---|
+| Game | 0 (off) | - | - |
+| Fidelity I | 2.80 | 2 m | 2 x 16 |
+| Fidelity II | 2.30 | 3 m | 2 x 32 |
+| Fidelity III | 2.00 | 4 m | 2 x 48 |
 
-Every Fidelity preset also uses Noise spread 128 and Sharp in motion.
+- **Strength** is how strongly nearby surfaces light each other. It goes from 0.1 to 10. The Game preset turns
+  it off. When it is on, it also takes over from the game's screen-space AO in shade. Both then use the same view of
+  what blocks the light.
+- **Radius** is how far a surface may be to light a spot. Larger costs more GPU time.
+- **Directions** and **Steps** set how many samples each pixel takes. More gives steadier light and costs more
+  GPU time.
+- It uses the Bitmask thickness from the Ambient occlusion section, so both treat objects as equally thick.
+- It works only with the Visibility bitmask AO method. With Horizon-based it is off and its settings are kept.
+- The presets reach farther as they go up. Their strength is set so all three give about the same amount of
+  light.
 
-- **Smoothing** calms the water before it reflects. Higher reflects objects more clearly but shows fewer
-  ripples and less glitter.
-- **Edge reach** is how close to the top of the screen reflections reach before fading. Higher shows more of
-  tall things in the water, such as trees and masts.
-- **Reflection angle** is how steeply the camera can look down before reflections fade out. The game fades them
-  between 25 and 35 degrees.
-- **Steps** are the samples along each ray. More gives crisper reflections of thin things. GPU time grows in
-  proportion.
-- **Hit refinement** checks the depth a few more times to find the exact point a ray hits.
-- **Thickness** is how deep behind a surface a ray still counts as a hit. Higher fills holes in reflections.
-  More steps need less of it.
-- **Far thickness** is the same for rays that travel far. Lower finds reflections on far water.
-- **Jitter** turns banding into fine noise that the game's anti-aliasing smooths. More steps need less of it.
-- **Noise spread** spreads that noise more finely over the pixels.
-- **Resolution** is the size the reflections are traced at. Half is the game's. Three quarters and Full give
-  sharper reflections and cost more GPU time. Full uses the game's own full-resolution path.
-- **Sharp in motion** keeps reflections from trailing during camera motion. While the camera moves each frame
-  shows only its own reflection.
-- **Smooth upscale** reads the reflection with a smooth filter instead of the game's plain one. It removes the
-  steps along reflected edges. It is not used at full resolution.
-- **Softening** blends each reflection pixel with its neighbors. It hides what is left of the blocky look at
-  some sharpness. It is not used at full resolution.
+**Screen-space shadows**
+
+| Preset | Contact shadows | Contact length | Distant shadows | Distant start | Distant thickness |
+|---|---|---|---|---|---|
+| Game | 0 (off) | - | 0 (off) | - | - |
+| Fidelity I | 1.00 | 32 px | 1.00 | 60 m | 0.015 |
+| Fidelity II | 1.00 | 60 px | 1.00 | 60 m | 0.015 |
+| Fidelity III | 1.00 | 128 px | 1.00 | 60 m | 0.015 |
+
+- **Contact shadows** are short sun shadows where things touch and on small details. The game's shadow maps are
+  too coarse for them.
+- **Contact length** is how far contact shadows reach, in pixels. Longer finds more but costs more GPU time.
+- **Distant shadows** are sun shadows of far trees, buildings and terrain. Far away the shadow maps get coarse
+  and leave small things out.
+- **Distant start** is where distant shadows fade in. They are full at twice this distance. Nearer, the game's
+  shadow maps are accurate and stay in charge.
+- **Distant thickness** is how deep distant things are taken to be, per meter of their distance. Higher finds more
+  shadow but also casts it behind thin things such as branches and poles.
+- Surfaces that face away from the sun keep the game's shadows. Sunlight through leaves and cloth stays as it is.
+- Pixels the game's shadow maps already shade fully are skipped. The image stays the same and it costs less.
+- They only work from what is on screen. Things off screen or hidden behind others cast no shadow here. The
+  game's shadow maps still cover those.
 
 **Screen-space reflections (Surfaces)**
 
@@ -165,47 +182,87 @@ Every Fidelity preset also uses Noise spread 128 and Sharp in motion.
 | Fidelity II | 0.80 | 0.70 | 64 | Three quarters |
 | Fidelity III | 1.00 | 0.70 | 96 | Full |
 
+Every Fidelity preset uses Ray spread 1.00, Brightness cap 128 and Specular occlusion 1.
+
 - **Strength** is how much of the screen-space reflection replaces the game's reflection. 0 keeps the game's.
 - **Max roughness** is the roughest surface that gets it. Rougher surfaces keep the game's reflection.
 - **Ray steps** set how far and how finely each ray searches. More costs more GPU time.
 - **Resolution** is the size the reflections are traced at. Three quarters and Full are sharper and cost more.
+- **Ray spread** is how much of a rough surface's blur the rays cover. 1 is the full blur. Lower is sharper with
+  less noise.
+- **Brightness cap** limits how bright one reflected point can be. Higher keeps bright reflections, such as a sunlit
+  doorway in a metal bowl. Too high can make single points sparkle.
+- **Specular occlusion** darkens the game's reflections in directions nearby objects block. 0 keeps the game's. It
+  needs Indirect lighting on and the Visibility bitmask AO method.
 
-**Indirect lighting**
+**Screen-space reflections (Water)**
 
-| Preset | Strength | Radius | Directions x steps |
-|---|---|---|---|
-| Game | 0 (off) | - | - |
-| Fidelity I | 2.80 | 2 m | 2 x 12 |
-| Fidelity II | 2.30 | 3 m | 2 x 20 |
-| Fidelity III | 2.00 | 4 m | 2 x 32 |
+| Preset | Smoothing | Water haze | Edge reach, top and bottom | Reflection angle | Steps | Hit refinement | Thickness | Far thickness | Jitter | Resolution | Smooth upscale | Softening |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Game | 0.70 | 1.00 | 0.70 | 35° | 128 | 0 | 2.0 | 0.018 | 1.50 | Half | 0 | 0 |
+| Fidelity I | 0.73 | 0 | 0.85 | 43° | 512 | 2 | 1.6 | 0.010 | 1.25 | Three quarters | 0.33 | 0.17 |
+| Fidelity II | 0.77 | 0 | 0.85 | 52° | 1024 | 3 | 1.3 | 0.010 | 1.00 | Three quarters | 0.67 | 0.33 |
+| Fidelity III | 0.80 | 0 | 0.85 | 60° | 4096 | 4 | 1.0 | 0.010 | 0.50 | Full | - | - |
 
-- **Strength** is how strongly nearby surfaces light each other. It goes from 0.1 to 10. The Game preset turns
-  it off. While on it also takes over from the game's screen-space AO in shade. Both then use the same view of
-  what blocks the light.
-- **Radius** is how far a surface may be to light a spot. More costs more GPU time.
-- **Directions** and **Steps** set how many samples each pixel takes. More gives steadier light and costs more
-  GPU time.
-- It uses the Bitmask thickness from the Ambient occlusion section. So both treat objects as equally thick.
-- It works only with the Visibility bitmask AO method. With Horizon-based it is off and its settings are kept.
-- The presets reach farther as they go up. Their strength is set so all three give about the same amount of
-  light.
+Every Fidelity preset also uses Far reflection Ripples, Edge sharpness top and bottom 1.5, Noise spread 128,
+Skip empty steps, Fill misses 1.00 and Sharp in motion.
+
+- **Smoothing** calms the water before it reflects. Higher reflects objects more clearly but shows fewer
+  ripples and less glitter.
+- **Intensity** is the brightness of the reflections. 1.00 is the game's.
+- **Water haze** is how much light glows from inside the water. The game adds it at full strength. That turns
+  far water milky. Lower lets the surface reflect more, as real water does at low angles. 1 is the game's.
+- **Far reflection** keeps far water reflecting at low angles, where the game lets it fade. Ripples keeps each
+  ripple's own shine. Flat treats the water as flat and evens out the ripples. Off is the game's.
+- **Edge reach, top and bottom** is how close to the top and bottom of the screen reflections reach before
+  fading. Higher shows more of tall things in the water, such as trees and masts.
+- **Edge reach, sides** is the same for the left and right edges.
+- **Edge sharpness** is how quickly reflections fade at those edges. Higher is a shorter and harder fade.
+- **Reflection angle** is how steeply the camera can look down before reflections fade out. The game fades them
+  between 25 and 35 degrees.
+- **Steps** are the samples along each ray. More gives crisper reflections of thin things. GPU time grows in
+  proportion.
+- **Hit refinement** checks the depth a few more times to find the exact point a ray hits.
+- **Thickness** is how deep behind a surface a ray still counts as a hit. Higher fills holes in reflections.
+  More steps need less of it.
+- **Far thickness** is the same for rays that travel far. Lower finds reflections on far water.
+- **Jitter** turns banding into fine noise that the game's anti-aliasing smooths. More steps need less of it.
+- **Noise spread** spreads that noise more finely over the pixels.
+- **Skip empty steps** skips the steps along each ray that cannot hit anything. A depth pyramid of the water
+  proves them empty. The image stays the same. It saves the most with many steps. At the game's 128 steps it
+  costs a little more.
+- **Fill misses** gives the rays the steps miss a second search over that depth pyramid. They take the first
+  surface they pass behind. Far reflections show fewer gaps. Reflections the steps find stay the same. The value
+  is the thickness in reflection pixels. It needs Skip empty steps.
+- **Environment fallback** fills water reflections that leave the screen. Map uses what the camera saw there
+  before. Map + past views also searches earlier views of the scene, which fills near shores and bridges. Fidelity
+  I and II use Map, Fidelity III Map + past views. Without it those parts show the game's sky reflection. It needs
+  Skip empty steps. Off is the game's.
+- **Resolution** is the size the reflections are traced at. Half is the game's. Three quarters and Full give
+  sharper reflections and cost more GPU time. Full uses the game's own full-resolution path.
+- **Sharp in motion** keeps reflections from trailing during camera motion. While the camera moves each frame
+  shows only its own reflection.
+- **Smooth upscale** reads the reflection with a smooth filter instead of the game's plain one. It removes the
+  steps along reflected edges. It is not used at full resolution.
+- **Softening** blends each reflection pixel with its neighbors. It hides what is left of the blocky look at
+  some sharpness. It is not used at full resolution.
 
 All settings are saved in `acvfidelity.ini` next to `ACValhalla.exe`. The file is created on the first start.
 
 ## Performance
 
-Measured at 1920x1080 on an RTX 3070 Ti. At 4K the cost is about four times higher. Upscaling such as DLSS
+Measured at 1920x1200 on an RTX 3070 Ti. At 4K the cost is about four times higher. Upscaling such as DLSS
 renders at a lower resolution and costs less.
 
 - **Level of detail** costs some frame rate. It depends on how much of the world is in view.
 - **Ambient occlusion** took 0.13 ms at Game.
-- **Screen-space reflections (Water)** took 0.19 ms at Game and 0.80 ms at Fidelity I. Fidelity II took 1.4 ms.
-  Fidelity III traces at full resolution and took 7.7 ms. The cost grows with the water on screen. A view with
-  more water took 11.4 to 12.0 ms at Fidelity III. These were measured at 1920x1200.
 - **Screen-space reflections (Surfaces)** took 0.49 ms at Fidelity I and 0.94 ms at Fidelity III. Fidelity II
-  traces at three quarters and Fidelity III at full resolution. Measured at 1920x1200.
-- **Indirect lighting** took 1.7 ms at Fidelity I, 2.7 ms at Fidelity II and 4.1 ms at Fidelity III. Measured
-  at 1920x1200.
+  traces at three quarters and Fidelity III at full resolution.
+- **Screen-space reflections (Water)** took 0.10 to 0.19 ms at Game. The depth pyramid for Skip empty steps
+  takes about 0.07 ms at full resolution. Fill misses adds 0.10 to 0.21 ms. The cost grows with the water on
+  screen.
+- **Environment fallback** with past views at Fidelity III adds about 2 to 5 ms. It costs more the more the camera
+  has looked around.
 
 ## Good to know
 
@@ -225,7 +282,7 @@ Visual Studio 2022 and CMake. Clone the dependencies into `deps` first from the 
 git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git deps\reshade
 ```
 
-ReShade passes its own ImGui functions to add-ons. So the ImGui commit has to match the one ReShade pins. For
+ReShade passes its own ImGui functions to add-ons, so the ImGui commit has to match the one ReShade pins. For
 v6.8.0 it's `3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c`:
 
 ```
@@ -265,6 +322,8 @@ The visibility bitmask in Ambient occlusion and the Indirect lighting follow the
 - [ReShade](https://github.com/crosire/reshade), BSD 3-Clause, copyright Patrick Mours. The add-on is built
   against its add-on API headers.
 - [Dear ImGui](https://github.com/ocornut/imgui), MIT, copyright Omar Cornut.
+- [Bend Studio's screen-space shadows](https://www.bendstudio.com/blog/inside-bend-screen-space-shadows/), Apache 2.0,
+  copyright Sony Interactive Entertainment. The contact shadows are derived from it.
 
 ## Development note
 

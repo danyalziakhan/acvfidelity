@@ -24,9 +24,11 @@
 #include "lod_fade.h"
 #include "ssr_angle.h"
 #include "lod_hook.h"
+#include "lod_lists.h"
 #include "scene_inject.h"
 #include "scene_state.h"
 #include "ssil.h"
+#include "sss.h"
 #include "ssr.h"
 #include "ssr2.h"
 
@@ -55,36 +57,36 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
 namespace
 {
 
-// The detail distance stops at 2.5x (factor 0.4). Nothing more was visible past it. Lower factors brought
-// geometry glitches and crashes in testing. The categories stop at 3.0x on top of it, as tested in game.
+// The detail distance stops at 2.5x (factor 0.4). Nothing more is visible past it. Lower factors cause
+// geometry glitches and crashes. The categories stop at 3.0x on top of it.
 const float MAX_DISTANCE = 2.5f;
-// Objects and foliage at 3.5x made distant trees flicker and break on the ground (2026-11-24). 3x held up.
+// Objects and foliage above 3x make distant trees flicker and break on the ground.
 const float MAX_CATEGORY = 3.0f;
-// Clutter only covers small plants near the player. Their spawn radius stays fixed. So it can go further.
-const float MAX_CLUTTER = 4.0f;
-// Grass: above 3x plants blinked and stretched at full raven height and the GPU hung, before the LOD guard. With
-// the guard holding Fidelity I values in the air, 4x held up on the ground and at full raven height.
-const float MAX_GRASS = 4.0f;
+// Clutter only covers small plants near the player. Their spawn radius stays fixed. So it can go farther.
+// Clutter and grass stop at 5x. The game's object lists and pools are sized for the window's maxima at start
+// (lod_lists.h).
+const float MAX_CLUTTER = 5.0f;
+const float MAX_GRASS = 5.0f;
 // The window's level of detail values: detail distance, the categories, then grass.
 const int LOD_GRASS = 1 + LOD_CATEGORIES;
 const int LOD_VALUES = 2 + LOD_CATEGORIES;
 // Game, Fidelity I, Fidelity II, Fidelity III: detail distance, then objects, clutter, foliage and grass.
 const float LOD_PRESETS[PRESETS][LOD_VALUES] = {
     {1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
-    {1.5f, 1.67f, 2.0f, 1.67f, 2.0f},
-    {2.0f, 2.33f, 3.0f, 2.33f, 3.0f},
-    {2.5f, 3.0f, 4.0f, 3.0f, 4.0f},
+    {1.5f, 1.67f, 2.5f, 1.67f, 2.5f},
+    {2.0f, 2.33f, 3.75f, 2.33f, 3.75f},
+    {2.5f, 3.0f, 5.0f, 3.0f, 5.0f},
 };
 const char *const LOD_KEYS[LOD_VALUES] = {"DetailDistance", "ObjectsDistance", "ClutterDetail", "FoliageDistance",
                                           "GrassDistance"};
 
 // The window's level of detail values, in the order of LOD_PRESETS.
 float g_lod[LOD_VALUES] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-// Model fade in seconds, per preset. A longer fade made pop-in more visible while riding. 0.25 s looked best.
+// Model fade in seconds, per preset. A longer fade keeps pop-in visible longer while riding.
 const float FADE_PRESETS[PRESETS] = {0.5f, 0.4f, 0.3f, 0.2f};
 const float MIN_FADE = 0.15f, MAX_FADE = 0.5f;
 float g_lod_fade = 0.5f;
-// Streaming distance of the main and long-range grids. Past 2x far detail dropped on 8 GB cards (video memory).
+// Streaming distance of the main and long-range grids. Past 2x far detail drops out on 8 GB cards (video memory).
 const float STREAM_PRESETS[PRESETS] = {1.0f, 2.0f, 2.0f, 2.0f};
 const float MAX_STREAM = 2.0f;
 float g_streaming = 1.0f;
@@ -92,6 +94,7 @@ float g_ao[AO_PARAMS];
 float g_ssr[SSR_PARAMS];
 float g_mat[MAT_PARAMS];
 float g_ssil[SSIL_PARAMS];
+float g_sss[SSS_PARAMS];
 
 // The master switch. Off gives the game its own values in every section. The settings stay as they are.
 bool g_enabled = true;
@@ -123,9 +126,9 @@ void load_values(const char *section, const param_def *defs, const float *preset
 
 void save_value(const char *section, const param_def &def, float value);
 
-// A section of acvfidelity.ini that is not exactly this version's (an old section name, a key this version doesn't
-// know, a key it needs missing, a value that doesn't parse or is out of range) is set to the default preset,
-// Fidelity II, and written back clean. No partial migration of old values. One log line per section reset.
+// A section of acvfidelity.ini that doesn't match this version is reset to Fidelity II and written back clean.
+// That covers an old section name, an unknown or missing key, and a value that doesn't parse or is out of range.
+// Old values are not migrated. One log line per section reset.
 struct ini_key
 {
     const char *key;
@@ -164,8 +167,8 @@ std::string section_problem(const char *section, const std::vector<ini_key> &key
     return "";
 }
 
-// Checks a section; if it is missing or not this version's, writes the default preset's values. Old section
-// names are removed first. True when the section was written.
+// Checks a section. If it is missing or doesn't match, writes the default preset's values. Old section names are
+// removed first. True when the section was written.
 bool check_section(const char *section, const std::vector<ini_key> &keys, std::initializer_list<const char *> old,
                    const std::function<void()> &write_defaults)
 {
@@ -226,6 +229,24 @@ void load_settings()
         const float key = config_float("General", "ToggleKey", float(VK_F11));
         g_toggle_key = key >= 0.0f && key < 256.0f ? int(key) : VK_F11;
     }
+    // An ini from before 0.9.0 has neither switch under [LevelOfDetail]. Its sections hold the old presets' values, so
+    // each one is set to Fidelity II once. The switches are written below, so this happens only once.
+    const bool old_ini = config_float("LevelOfDetail", "RaiseLimits", -1.0f) < 0.0f &&
+                         config_float("LevelOfDetail", "SeparateObjectMemory", -1.0f) < 0.0f;
+    bool reset_all = false;
+    {
+        std::vector<std::pair<std::string, std::string>> lines;
+        reset_all = old_ini && config_section("LevelOfDetail", lines);
+    }
+    if (reset_all)
+    {
+        for (const char *section : {"LevelOfDetail", "AmbientOcclusion", "IndirectLighting", "ScreenSpaceShadows",
+                                    "ScreenSpaceReflectionsSurfaces", "ScreenSpaceReflectionsWater",
+                                    "ScreenSpaceReflections"})
+            config_remove_section(section);
+        dd_log(reshade::log::level::warning, "acvfidelity.ini: settings from an older version, every section set to "
+                                             "Fidelity II");
+    }
     {
         std::vector<ini_key> keys;
         for (int i = 0; i < LOD_VALUES; ++i)
@@ -234,30 +255,41 @@ void load_settings()
                               : i == 1 + LOD_CLUTTER ? MAX_CLUTTER
                               : i == LOD_GRASS       ? MAX_GRASS
                                                      : MAX_CATEGORY;
-            // Grass follows clutter in the release window; a save writes it all the same.
+            // Grass follows clutter in the window. A save still writes it.
             keys.push_back({LOD_KEYS[i], 1.0f, max, i != LOD_GRASS});
         }
         keys.push_back({"ModelFade", MIN_FADE, MAX_FADE, true});
         keys.push_back({"StreamingDistance", 1.0f, MAX_STREAM, true});
+        // Not in the window. A missing key means 1.
+        keys.push_back({"RaiseLimits", 0.0f, 1.0f, false});
+        keys.push_back({"SeparateObjectMemory", 0.0f, 1.0f, false});
         check_section("LevelOfDetail", keys, {}, [] {
             std::copy(LOD_PRESETS[2], LOD_PRESETS[2] + LOD_VALUES, g_lod);
             g_lod_fade = FADE_PRESETS[2];
             g_streaming = STREAM_PRESETS[2];
             save_lod();
         });
+        if (reset_all)
+        {
+            config_set("LevelOfDetail", "RaiseLimits", 1);
+            config_set("LevelOfDetail", "SeparateObjectMemory", 1);
+        }
     }
     check_section("AmbientOcclusion", keys_of(AO_DEFS, AO_PARAMS), {}, [] {
         write_preset("AmbientOcclusion", AO_DEFS, &AO_PRESET_VALUES[0][0], AO_PARAMS, AO_DEFAULT_PRESET);
     });
-    check_section("ScreenSpaceReflectionsWater", keys_of(SSR_DEFS, SSR_PARAMS), {"ScreenSpaceReflections"}, [] {
-        write_preset("ScreenSpaceReflectionsWater", SSR_DEFS, &SSR_PRESET_VALUES[0][0], SSR_PARAMS, SSR_DEFAULT_PRESET);
+    check_section("IndirectLighting", keys_of(SSIL_DEFS, SSIL_PARAMS), {}, [] {
+        write_preset("IndirectLighting", SSIL_DEFS, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS, SSIL_DEFAULT_PRESET);
+    });
+    check_section("ScreenSpaceShadows", keys_of(SSS_DEFS, SSS_PARAMS), {}, [] {
+        write_preset("ScreenSpaceShadows", SSS_DEFS, &SSS_PRESET_VALUES[0][0], SSS_PARAMS, SSS_DEFAULT_PRESET);
     });
     check_section("ScreenSpaceReflectionsSurfaces", keys_of(MAT_DEFS, MAT_PARAMS), {}, [] {
         write_preset("ScreenSpaceReflectionsSurfaces", MAT_DEFS, &MAT_PRESET_VALUES[0][0], MAT_PARAMS,
                      MAT_DEFAULT_PRESET);
     });
-    check_section("IndirectLighting", keys_of(SSIL_DEFS, SSIL_PARAMS), {}, [] {
-        write_preset("IndirectLighting", SSIL_DEFS, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS, SSIL_DEFAULT_PRESET);
+    check_section("ScreenSpaceReflectionsWater", keys_of(SSR_DEFS, SSR_PARAMS), {"ScreenSpaceReflections"}, [] {
+        write_preset("ScreenSpaceReflectionsWater", SSR_DEFS, &SSR_PRESET_VALUES[0][0], SSR_PARAMS, SSR_DEFAULT_PRESET);
     });
     for (int i = 0; i < LOD_VALUES; ++i)
     {
@@ -283,17 +315,25 @@ void load_settings()
     load_values("ScreenSpaceReflectionsSurfaces", MAT_DEFS, &MAT_PRESET_VALUES[0][0], MAT_PARAMS, MAT_DEFAULT_PRESET,
                 g_mat);
     load_values("IndirectLighting", SSIL_DEFS, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS, SSIL_DEFAULT_PRESET, g_ssil);
+    load_values("ScreenSpaceShadows", SSS_DEFS, &SSS_PRESET_VALUES[0][0], SSS_PARAMS, SSS_DEFAULT_PRESET, g_sss);
 }
 
-// The surface reflections and the indirect lighting. The indirect light's thickness is the AO section's bitmask
-// thickness.
+// The surface reflections, the indirect lighting and the screen-space shadows. The indirect light's visibility takes
+// the AO section's bitmask thickness, its cap per distance and Min visibility (not the Far occluder fade).
 void scene_set(bool enabled)
 {
     ssr2_set(enabled ? g_mat : MAT_PRESET_VALUES[0]);
-    // Indirect lighting needs the bitmask: with Horizon-based AO it is off, its values kept.
-    ssil_set(enabled && g_ao[AO_METHOD] >= 0.5f ? g_ssil : SSIL_PRESET_VALUES[0], g_ao[AO_THICKNESS]);
+    // Indirect lighting needs the bitmask. With Horizon-based AO it is off and its values are kept.
+    const bool ssil_on = enabled && g_ao[AO_METHOD] >= 0.5f && g_ssil[SSIL_STRENGTH] > 0.0f;
+    ssil_ao ao;
+    ao.thickness = g_ao[AO_THICKNESS];
+    ao.per_distance = g_ao[AO_THICK_PER_DIST];
+    ao.min_visibility = g_ao[AO_MIN_VISIBILITY];
+    ssil_set(enabled && g_ao[AO_METHOD] >= 0.5f ? g_ssil : SSIL_PRESET_VALUES[0], ao);
+    // Specular occlusion comes from the indirect lighting's bitmask and rides on the Surfaces' edit of the lighting.
+    ssil_set_spec(ssil_on && g_mat[MAT_STRENGTH] > 0.0f ? g_mat[MAT_SPEC_OCC] : 0.0f);
+    sss_set(enabled ? g_sss : SSS_PRESET_VALUES[0]);
 }
-
 
 // Hands the values to the LOD control. It eases the game toward them.
 void push_lod(const float *values)
@@ -312,9 +352,6 @@ void save_lod()
     config_set("LevelOfDetail", "StreamingDistance", std::round(g_streaming * 100.0f) / 100.0f);
 }
 
-
-
-
 bool on_overlay(effect_runtime *, bool open, input_source)
 {
     g_overlay_open = open;
@@ -322,7 +359,7 @@ bool on_overlay(effect_runtime *, bool open, input_source)
 }
 
 // Applies the settings, or the game's own values while switched off. Level of detail comes back through its
-// usual gradual climb, under the guard.
+// usual gradual climb.
 void apply_all()
 {
     if (g_enabled)
@@ -492,8 +529,6 @@ void on_overlay_draw(effect_runtime *)
     ImGui::PopStyleVar();
 }
 
-
-
 // The DLSS toggle key when ACV DLSS is loaded, else 0.
 int read_dlss_key()
 {
@@ -517,8 +552,8 @@ void on_present(effect_runtime *runtime)
     overlay_was_open = g_overlay_open;
     if (!g_overlay_open && g_dlss_key != 0 && runtime->is_key_pressed(g_dlss_key))
         g_dlss_indicator_until = std::chrono::steady_clock::now() + INDICATOR_TIME;
-    // At most one switch a second: each one reloads detail and rebuilds the reflection targets, and rapid
-    // switching made the GPU fault (2026-11-25).
+    // At most one switch a second. Each one reloads detail and rebuilds the reflection targets. Rapid switching
+    // can fault the GPU.
     static std::chrono::steady_clock::time_point last_toggle{};
     if (!g_overlay_open && g_toggle_key != 0 && runtime->is_key_pressed(g_toggle_key) &&
         std::chrono::steady_clock::now() - last_toggle >= std::chrono::seconds(1))
@@ -527,23 +562,25 @@ void on_present(effect_runtime *runtime)
         set_enabled(!g_enabled, "the toggle key");
     }
     diagnostics_present(runtime->get_command_queue());
+    lod_lists_frame();
     lod_control_frame();
     lod_fade_frame();
     ssr_angle_frame(lod_hook_object());
-    // The surface reflections and the indirect lighting go on once the game has drawn a while.
+    // The surface reflections, the indirect lighting and the shadows start once the game has drawn a while.
     static int frames = 0;
     if (++frames == 600)
     {
         ssr2_start();
         ssil_start();
+        sss_start();
     }
+    sss_present();
     scene::present();
 }
 
 const ImVec4 WARNING_COLOR(0.96f, 0.73f, 0.24f, 1.0f);
 
-// Grass distance for a clutter detail: the same, capped at the grass maximum. The 2:3 ratio of earlier versions
-// dates from before the LOD guard.
+// Grass distance for a clutter detail: the same value, capped at the grass maximum.
 float grass_for(float clutter)
 {
     return std::min(std::round(clutter * 100.0f) / 100.0f, MAX_GRASS);
@@ -702,9 +739,6 @@ int preset_of(const float *values, const float *presets, int count)
     return PRESETS;
 }
 
-// Draws a section: the preset combo and the sliders. The Game preset sets
-// the game's own values. Values apply when a slider is let go. Each change makes
-// new shader copies. True when something changed.
 // Writes every shown value of a section to the ini.
 void save_section(const char *section, const param_def *defs, const float *values, int count)
 {
@@ -716,6 +750,20 @@ void save_section(const char *section, const param_def *defs, const float *value
 // Shown on the indirect lighting's controls while AO is Horizon-based.
 const char *const SSIL_NEEDS_BITMASK = "Needs the Visibility bitmask AO method.";
 
+// Surfaces: specular occlusion needs the indirect lighting (its bitmask) and Surfaces' own strength.
+const char *mat_inactive_note(int i, const float *values)
+{
+    if (i != MAT_SPEC_OCC)
+        return nullptr;
+    if (g_ao[AO_METHOD] < 0.5f || g_ssil[SSIL_STRENGTH] <= 0.0f)
+        return "Needs indirect lighting and the Visibility bitmask AO method.";
+    if (values[MAT_STRENGTH] <= 0.0f)
+        return "Needs Strength above 0.";
+    return nullptr;
+}
+
+// Draws a section: the preset combo and the sliders. Values apply when a slider is let go. Each change makes new
+// shader copies. True when something changed.
 bool tuning_section(const char *title, const char *section, const param_def *defs, const float *presets,
                     int count, float *values, const int *order)
 {
@@ -751,9 +799,11 @@ bool tuning_section(const char *title, const char *section, const param_def *def
 
     auto slider = [&](int i) {
         const param_def &def = defs[i];
-        // A setting the chosen method doesn't use stays in place, greyed out.
+        // A setting the chosen method doesn't use stays in place, grayed out.
         const char *inactive = defs == AO_DEFS    ? ao_inactive_note(i, values)
                                : defs == SSR_DEFS ? ssr_inactive_note(i, values)
+                               : defs == MAT_DEFS ? mat_inactive_note(i, values)
+                               : defs == SSS_DEFS ? sss_inactive_note(i, values)
                                : section_off      ? SSIL_NEEDS_BITMASK
                                                   : nullptr;
         ImGui::BeginDisabled(inactive != nullptr);
@@ -833,10 +883,16 @@ void indirect_section()
         scene_set(true);
 }
 
+void shadows_section()
+{
+    if (tuning_section("Screen-space shadows", "ScreenSpaceShadows", SSS_DEFS, &SSS_PRESET_VALUES[0][0], SSS_PARAMS,
+                       g_sss, SSS_ORDER))
+        scene_set(true);
+}
 
-// The status line above the settings: always exactly one short line, so the settings never move. Every message
-// fits the window's default width. When several apply, the most important one shows: a part that is not running,
-// then a load or the guard, then Running. The log has the details.
+// The status line above the settings. It is always one short line so the settings never move. When several
+// messages apply the most important shows. A part that is not running comes first, then a load, then Running. The
+// log has the details.
 void draw_status()
 {
     const float top = ImGui::GetCursorPosY();
@@ -855,10 +911,8 @@ void draw_status()
         text = "Loading: the game's own detail for a moment.";
     else if (lod_control_categories() && !lod_control_grass())
         text = "Grass distance: waiting for the game world.";
-    else if (lod_control_guarded())
-        text = "Level of detail eased while new detail streams in.";
     else
-        text = "Running: level of detail, AO, reflections and indirect lighting.";
+        text = "Running: level of detail, AO, indirect lighting, shadows and reflections.";
     if (warning)
         ImGui::PushStyleColor(ImGuiCol_Text, WARNING_COLOR);
     ImGui::TextUnformatted(text.c_str());
@@ -867,14 +921,15 @@ void draw_status()
     ImGui::SetCursorPosY(top + ImGui::GetTextLineHeightWithSpacing());
 }
 
-// One preset for every section. It shows the preset all sections match, or Custom. Nothing of it is saved: it
-// follows from the sections' values, like each section's own preset.
+// One preset for every section. It shows the preset all sections match, or Custom. It is not saved. It follows
+// from the sections' values like each section's own preset.
 void global_preset()
 {
     const int sections[] = {lod_preset(), preset_of(g_ao, &AO_PRESET_VALUES[0][0], AO_PARAMS),
                             preset_of(g_ssr, &SSR_PRESET_VALUES[0][0], SSR_PARAMS),
                             preset_of(g_mat, &MAT_PRESET_VALUES[0][0], MAT_PARAMS),
-                            preset_of(g_ssil, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS)};
+                            preset_of(g_ssil, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS),
+                            preset_of(g_sss, &SSS_PRESET_VALUES[0][0], SSS_PARAMS)};
     int current = sections[0];
     for (int s : sections)
         if (s != current)
@@ -890,10 +945,12 @@ void global_preset()
                 std::copy(SSR_PRESET_VALUES[p], SSR_PRESET_VALUES[p] + SSR_PARAMS, g_ssr);
                 std::copy(MAT_PRESET_VALUES[p], MAT_PRESET_VALUES[p] + MAT_PARAMS, g_mat);
                 std::copy(SSIL_PRESET_VALUES[p], SSIL_PRESET_VALUES[p] + SSIL_PARAMS, g_ssil);
+                std::copy(SSS_PRESET_VALUES[p], SSS_PRESET_VALUES[p] + SSS_PARAMS, g_sss);
                 save_section("AmbientOcclusion", AO_DEFS, g_ao, AO_PARAMS);
-                save_section("ScreenSpaceReflectionsWater", SSR_DEFS, g_ssr, SSR_PARAMS);
-                save_section("ScreenSpaceReflectionsSurfaces", MAT_DEFS, g_mat, MAT_PARAMS);
                 save_section("IndirectLighting", SSIL_DEFS, g_ssil, SSIL_PARAMS);
+                save_section("ScreenSpaceShadows", SSS_DEFS, g_sss, SSS_PARAMS);
+                save_section("ScreenSpaceReflectionsSurfaces", MAT_DEFS, g_mat, MAT_PARAMS);
+                save_section("ScreenSpaceReflectionsWater", SSR_DEFS, g_ssr, SSR_PARAMS);
                 ao_set(g_ao);
                 ssr_set(g_ssr);
                 scene_set(true);
@@ -931,21 +988,22 @@ void draw_window(effect_runtime *runtime)
     ImGui::Spacing();
     ao_section();
     ImGui::Spacing();
-    ssr_section();
+    indirect_section();
+    ImGui::Spacing();
+    shadows_section();
     ImGui::Spacing();
     surfaces_section();
     ImGui::Spacing();
-    indirect_section();
+    ssr_section();
     ImGui::EndDisabled();
 
 }
 
-// ReShade's Generic Depth add-on copies the game's depth buffer on ReShade's own command list before effects.
-// It does this every frame, whether or not an effect uses it. During a fast travel or a load the game reuses that
-// memory while the buffer still exists. The copy then faulted the GPU and the game closed, even with no other
-// add-on. With copies before clear operations at full (2) it copies on the game's own command lists instead.
-// The buffer is still valid there. It reads the setting when the device is made, after add-ons load. So it is
-// set here when Generic Depth is on. ACV Fidelity doesn't need it. Turning it off works as well.
+// ReShade's Generic Depth add-on copies the game's depth buffer on ReShade's own command list every frame. During
+// a fast travel or a load the game reuses that memory while the buffer still exists. The copy then faults the GPU
+// and the game closes, even with no other add-on. With copies before clear operations at full (2) it copies on the
+// game's own command lists, where the buffer is still valid. It reads the setting when the device is made, after
+// add-ons load. So it is set here when Generic Depth is on. ACV Fidelity doesn't need it. Turning it off works too.
 void guard_generic_depth()
 {
     char disabled[2048] = {};
@@ -968,7 +1026,7 @@ void guard_generic_depth()
     char text[256];
     snprintf(text, sizeof(text),
              "ReShade's Generic Depth add-on is on: set its copy before clear operations to full (was %d). Its "
-             "default crashed the game on fast travel. Turning Generic Depth off works as well",
+             "default can crash the game on fast travel. Turning Generic Depth off works as well",
              mode);
     dd_log(reshade::log::level::warning, text);
 }
@@ -984,16 +1042,31 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         load_settings();
         diagnostics_start(config_float("Diagnostics", "Debug", 0.0f) != 0.0f);
         log_start();
+        // The game's object lists and pools, before the game creates its device. Sized for the window's maxima,
+        // since the sliders change live. RaiseLimits=0 keeps the game's own. SeparateObjectMemory=0 leaves the
+        // object records in the game's frame memory.
+        if (config_float("LevelOfDetail", "RaiseLimits", 1.0f) != 0.0f)
         {
-            char text[320];
+            lod_lists_install(lod_lists_capacity_for(MAX_DISTANCE, MAX_CATEGORY));
+            lod_lists_install_pools();
+            if (config_float("LevelOfDetail", "SeparateObjectMemory", 1.0f) != 0.0f)
+                lod_lists_install_own_memory();
+            else
+                dd_log(reshade::log::level::info, "LOD lists: SeparateObjectMemory=0, the game's shared memory");
+        }
+        else
+            dd_log(reshade::log::level::info, "LOD lists: RaiseLimits=0, the game's own limits");
+        {
+            char text[360];
             snprintf(text, sizeof(text),
                      "settings: detail distance %.2fx, objects %.2fx, foliage %.2fx, clutter %.2fx, grass %.2fx, AO %s, "
-                     "reflections %s, surfaces %s, indirect lighting %s",
+                     "reflections %s, surfaces %s, indirect lighting %s, shadows %s",
                      g_lod[0], g_lod[1 + LOD_OBJECTS], g_lod[1 + LOD_FOLIAGE], g_lod[1 + LOD_CLUTTER], g_lod[LOD_GRASS],
                      PRESET_NAMES[preset_of(g_ao, &AO_PRESET_VALUES[0][0], AO_PARAMS)],
                      PRESET_NAMES[preset_of(g_ssr, &SSR_PRESET_VALUES[0][0], SSR_PARAMS)],
                      PRESET_NAMES[preset_of(g_mat, &MAT_PRESET_VALUES[0][0], MAT_PARAMS)],
-                     PRESET_NAMES[preset_of(g_ssil, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS)]);
+                     PRESET_NAMES[preset_of(g_ssil, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS)],
+                     PRESET_NAMES[preset_of(g_sss, &SSS_PRESET_VALUES[0][0], SSS_PARAMS)]);
             dd_log(reshade::log::level::info, text);
         }
         guard_generic_depth();
@@ -1005,12 +1078,13 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         ao_register();
         ssr_set(g_ssr);
         ssr_register();
-        // After light_register (in ao_register): the scene hook's pipeline bind runs after the lighting's, and
-        // the state it reads is followed before it.
+        // After light_register (in ao_register). The scene hook's pipeline bind runs after the lighting's. The
+        // state it reads is tracked before it.
         scene_state::register_events();
         scene::register_events();
         ssr2_register();
         ssil_register();
+        sss_register();
         scene_set(true);
         if (!g_enabled)
             apply_all();
@@ -1019,6 +1093,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
     case DLL_PROCESS_DETACH:
         // Unloaded while the game keeps running. Give it its own factor back.
         lod_control_shutdown();
+        lod_lists_remove();
         // At process exit the threads are already gone. Only a real unload shuts the modules down.
         if (reserved == nullptr)
         {

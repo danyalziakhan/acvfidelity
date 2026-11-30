@@ -45,7 +45,7 @@ private:
         uint64_t a = 0, b = 0, c = 0; // view handle, or buffer handle, offset and size
         uint64_t origin_heap = 0;     // where the game created it
         uint32_t origin_offset = 0;
-        uint32_t serial = 0;          // of the write that created it; a copy keeps it
+        uint32_t serial = 0;          // of the write that created it. A copy keeps it.
         reshade::api::descriptor_type type = reshade::api::descriptor_type::sampler;
         bool used = false;
     };

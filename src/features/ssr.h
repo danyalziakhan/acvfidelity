@@ -5,8 +5,8 @@
 // Screen-space reflections. The game's SSR is a half-resolution full-screen
 // pass for water and flat surfaces. Every value below is a literal in a copy
 // of its pixel shader. The copy is bound whenever the game binds its own
-// pipeline. Changes show while the game runs. At the game's values the
-// game's own pipeline runs. Higher always means more of what the name says.
+// pipeline. At the game's values the game's own pipeline runs. Higher always
+// means more of what the name says.
 
 enum ssr_param
 {
@@ -26,7 +26,6 @@ enum ssr_param
     SSR_EDGE_X,
     SSR_EDGE_X_SHARPNESS,
     SSR_EDGE_Y_SHARPNESS,
-    SSR_SKY,
     SSR_INTENSITY,
     SSR_NOISE,
     SSR_SOFTEN,
@@ -37,18 +36,29 @@ enum ssr_param
     SSR_RESOLUTION,
     SSR_MIP_SCALE,
     SSR_HISTORY_MOTION,
+    SSR_TRACE_SKIP, // the water trace skips spans of steps our depth pyramid proves empty (scene::wpyr_enable)
+    SSR_TRACE_FILL, // rays the steps miss walk the pyramid and take the first surface they pass behind
+    SSR_WATER_HAZE, // the water lighting's body term times 1 - (1 - haze) x F_env (water_clarity.cpp)
+    // Water seams and rims. Side exit and Ray end fade are hidden and stay at the game's 0 in every preset.
+    SSR_SIDE_EXIT,    // hits past the left / right edge shown with a falling confidence (reach, 0 off)
+    SSR_RAY_END_FADE, // alpha fades over the last share of the ray (0 off)
+    SSR_ENV_FALLBACK, // misses take a map of what the screen showed (strength, 0 off; needs Skip empty steps)
+    SSR_FAR_REFLECTION, // the lake copies' Fresnel floor: 0 off, 1 the wave normal's n.V, 2 flat water's up.V
+                        // (water_clarity.cpp fresnel_floor_patch)
     SSR_PARAMS
 };
 extern const param_def SSR_DEFS[SSR_PARAMS];
 // The window's order, in groups: look (where reflections show), tracing, image. The settings not shown in the
 // window follow.
 const int SSR_ORDER[SSR_PARAMS] = {
-    SSR_SMOOTHING,     SSR_EDGE_Y,         SSR_ANGLE,                                         // look
+    SSR_SMOOTHING,     SSR_INTENSITY,      SSR_WATER_HAZE,    SSR_FAR_REFLECTION, SSR_EDGE_Y,   SSR_EDGE_X,
+    SSR_EDGE_Y_SHARPNESS, SSR_EDGE_X_SHARPNESS, SSR_ANGLE,                                     // look
     SSR_STEPS,         SSR_REFINE,         SSR_THICKNESS,     SSR_FAR_THICKNESS, SSR_JITTER, SSR_NOISE, // tracing
+    SSR_TRACE_SKIP,    SSR_TRACE_FILL,
     SSR_RESOLUTION,    SSR_HISTORY_MOTION, SSR_UPSCALE,       SSR_SOFTEN,                         // image
     SSR_UPSCALE_FILTER, SSR_LENGTH,        SSR_DISTANCE_SMOOTHING, SSR_FAR_DETAIL, SSR_RAY_CUTOFF,
-    SSR_SHORT_THICKNESS, SSR_JITTER_RAMP,  SSR_START_OFFSET,  SSR_EDGE_X,        SSR_EDGE_X_SHARPNESS,
-    SSR_EDGE_Y_SHARPNESS, SSR_SKY,         SSR_INTENSITY,     SSR_MIP_SCALE};
+    SSR_SHORT_THICKNESS, SSR_JITTER_RAMP,  SSR_START_OFFSET,
+    SSR_MIP_SCALE,     SSR_SIDE_EXIT,      SSR_RAY_END_FADE,  SSR_ENV_FALLBACK};
 extern const float SSR_PRESET_VALUES[PRESETS][SSR_PARAMS];
 const int SSR_DEFAULT_PRESET = 2; // Fidelity II
 
@@ -60,5 +70,12 @@ void ssr_set(const float values[SSR_PARAMS]);
 bool ssr_ready();
 // The window's text for a setting's value (Half / Three quarters / Full, Off / On), or nullptr for the plain number.
 const char *ssr_value_name(const param_def &def, float value);
-// Why a setting is greyed out, or nullptr when it applies.
+// Why a setting is grayed out, or nullptr when it applies.
 const char *ssr_inactive_note(int param, const float values[SSR_PARAMS]);
+// The copy of a water trace pipeline that reads our pyramid in T4's slot, or 0. The game's bind sets the plain copy
+// (`plain`, 0 for the game's own). The scene hook swaps in the pyramid copy at the draw once the pyramid is built and
+// bound, and keeps the plain one when it can't.
+uint64_t ssr_trace_pyramid(uint64_t game_pipeline, uint64_t *plain);
+// For a water resolve pipeline of the game (or its sibling): the pipeline its bind sets, our copy or the game's own.
+// 0 for any other pipeline.
+uint64_t ssr_resolve_bound(uint64_t game_pipeline);

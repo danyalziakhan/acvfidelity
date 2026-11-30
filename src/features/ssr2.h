@@ -23,6 +23,7 @@ enum material_param
     MAT_MOVE_HIGH,
     MAT_CHARACTERS,
     MAT_CHARACTER_HITS,
+    MAT_SPEC_OCC,
     MAT_PARAMS
 };
 extern const param_def MAT_DEFS[MAT_PARAMS];
@@ -31,6 +32,6 @@ const int MAT_DEFAULT_PRESET = 2; // Fidelity II, like every section
 
 // Applies the values: on while Strength > 0 and the add-on is on. Before ssr2_start only stores them.
 void ssr2_set(const float values[MAT_PARAMS]);
-// Once the game has drawn a while: the values from then on take effect.
+// Called once the game has drawn a while. The values take effect from then on.
 void ssr2_start();
 void ssr2_register(); // at load, after scene::register_events

@@ -7,11 +7,12 @@
 //   advances in Call of Duty: WWII"). p = 3 leaves soft outer AO alone.
 // - Bounce light: the probe bounce light times k, right after the game's own
 //   multiplier CB0[0][103].z.
-// - Sky fill and contact shadow strength, debug only.
+// - Sky light: the probe sky light times k, with a day and a night value.
+// - Contact shadow strength: sat(1 + k (contact - 1)). Hidden, kept at the game's 1.
 //
 // Sites are found by pattern on the decoded instructions. Every reader is
-// bounds checked. Anything unexpected leaves the shader alone. New code reads
-// only registers the shader already uses, plus one new temp.
+// bounds checked. Anything unexpected leaves the shader alone. Inserted code
+// reads only registers the shader already uses, plus temps above its own.
 
 #include "light_patch.h"
 #include "shader_patch.h"
@@ -856,17 +857,17 @@ struct planner
             n_src.back() = nb;
             before(j, {make(OP_MAD, false, {dst(nb, mask), swz_neg(m.ops[1].index[0], comps(m.ops[1])), n_src, n_src})});
         }
-        // Right before the site, laid out like X (54 variants write X over the occlusion register, so this can't
-        // wait until after the site): q = pr.temps + 3 gets occlusion x n (n_occ, the bounce part of X), n itself
-        // becomes n_raw in X's channels.
+        // Right before the site, laid out like X: q = pr.temps + 3 gets occlusion x n (n_occ, the bounce part of X).
+        // n itself becomes n_raw in X's channels. This can't wait until after the site. 54 variants write X over the
+        // occlusion register.
         const int amb = ra == d ? 1 : 2;
         tokens amb_nb = copy(site.ops[amb]);
         amb_nb.back() = nb;
         const std::string xm = comps(site.ops[0]);
-        // The occlusion's min: min O, M, A.cccc (A the screen AO, M the multi-bounce material AO; 5859 line 1092),
-        // as the occlusion operand's last writer, or feeding it through movc O.xyzw, C, K x minv, minv (the class
-        // factor form). M goes to mb = pr.temps + 4 and A to every channel of aa = pr.temps + 5 before that min, then
-        // M is laid out like X. Not found: combine 3 adds ours only.
+        // The occlusion's min: min O, M, A.cccc, A the screen AO and M the multi-bounce material AO. It is the
+        // occlusion operand's last writer, or feeds it through movc O.xyzw, C, K x minv, minv (the class factor
+        // form). M goes to mb = pr.temps + 4 and A to every channel of aa = pr.temps + 5 before that min. Then M is
+        // laid out like X. Not found: combine 3 adds ours only.
         const uint32_t mb = pr.temps + 4, aa = pr.temps + 5, occ_reg = site.ops[3 - amb].index[0];
         auto last_writer = [&](uint32_t reg, long before_i) {
             for (long j = before_i - 1; j >= 0; --j)
@@ -1082,6 +1083,8 @@ struct planner
                 return "the register is declared already";
             if (r.space == 2 && r.lower <= LIGHT_SSIL_REGISTER && LIGHT_SSIL_REGISTER <= r.upper)
                 return "the indirect light register is declared already";
+            if (v.spec_occ && r.space == 2 && r.lower <= LIGHT_SPEC_OCC_REGISTER && LIGHT_SPEC_OCC_REGISTER <= r.upper)
+                return "the specular occlusion register is declared already";
             // dcl_resource_texture2d (float,float,float,float) in space 2.
             const uint32_t *dt = pr.tokens.data() + ins()[r.index].at;
             if (r.op == OP_DCL_RESOURCE && r.space == 2 && (dt[0] >> 11 & 0x1F) == 3 && dt[pr.sizes[r.index] - 2] == 0x5555)
@@ -1194,12 +1197,34 @@ struct planner
         const bool neg_first = is_temp(a1) && a1.modifier == 1 && a1.index[0] == p;
         const operand &i_op = neg_first ? a2 : a1;
         const tokens cb62 = {0x0030800Au, 2, 0, 62}; // CB2[0][62].x
-        std::vector<tokens> code = {uv_line, read, e_line,
-                                    make(OP_MUL, false, {dst(u, "x"), sel(u, 'x'), cb62}),
-                                    make(OP_MAX, false, {dst(u, "x"), sel(u, 'x'), lit(1e-20f)}),
-                                    make(OP_DIV, false, {dst(t, "xyz"), swz(t, "xyzx"), swz(u, "xxxx")}),
-                                    make(OP_ADD, false, {dst(t, "xyz"), swz(t, "xyzx"), swz_neg(p, pk)}),
-                                    make(OP_MAD, false, {dst(t, "xyz"), swz(t, "wwww"), swz(t, "xyzx"), swz(p, pk)})};
+        // Specular occlusion: our texture at space-2 t12, range id max + 4, is read into u first. The indirect light
+        // takes max + 1 or + 3. f = sat(1 - x) stays in u.z since the exposure goes to u.x only.
+        // P' = P f + c (S / E - P f).
+        std::vector<tokens> code;
+        if (v.spec_occ)
+        {
+            tokens read_so = renamed(size_t(sample), si.ops[0].index[0], u, si.ops[1].index[0], u);
+            read_so[res_at + 1] = max_id + 4;
+            read_so[res_at + 2] = LIGHT_SPEC_OCC_REGISTER;
+            code.push_back(renamed(size_t(sample - 1), 0, u, 0, u));
+            code.push_back(read_so);
+            code.push_back(make(OP_ADD, true, {dst(u, "z"), swz_neg(u, "xxxx"), lit(1.0f)}));
+        }
+        code.insert(code.end(), {uv_line, read, e_line, make(OP_MUL, false, {dst(u, "x"), sel(u, 'x'), cb62}),
+                                 make(OP_MAX, false, {dst(u, "x"), sel(u, 'x'), lit(1e-20f)}),
+                                 make(OP_DIV, false, {dst(t, "xyz"), swz(t, "xyzx"), swz(u, "xxxx")})});
+        if (v.spec_occ)
+        {
+            code.push_back(make(OP_MAD, false, {dst(t, "xyz"), swz_neg(p, pk), swz(u, "zzzz"), swz(t, "xyzx")}));
+            code.push_back(make(OP_MUL, false, {dst(t, "xyz"), swz(t, "wwww"), swz(t, "xyzx")}));
+            code.push_back(make(OP_MAD, false, {dst(t, "xyz"), swz(p, pk), swz(u, "zzzz"), swz(t, "xyzx")}));
+            s.spec_occ_in = true;
+        }
+        else
+        {
+            code.push_back(make(OP_ADD, false, {dst(t, "xyz"), swz(t, "xyzx"), swz_neg(p, pk)}));
+            code.push_back(make(OP_MAD, false, {dst(t, "xyz"), swz(t, "wwww"), swz(t, "xyzx"), swz(p, pk)}));
+        }
         // The game's final gloss: the one read by its probe mip line, add rM.c, -rG.c, CB0[0][211].x (exactly one).
         long mip_line = -1;
         int mip_lines = 0;
@@ -1226,9 +1251,17 @@ struct planner
                          {make(OP_MAD, false, {dst(x, m3), swz(lerp.ops[1].index[0], comps(lerp.ops[1])),
                                                source(d, d_sw), swz(t, swizzle_for(m3, "xyz"))})}});
         std::vector<tokens> decls = {dcl};
+        if (v.spec_occ)
+        {
+            tokens so_dcl = dcl;
+            so_dcl[2] = max_id + 4;
+            so_dcl[3] = so_dcl[4] = LIGHT_SPEC_OCC_REGISTER;
+            decls.push_back(so_dcl);
+        }
         if (v.ssr2_gloss)
         {
-            // After the gloss line: store (gloss, 1) at the pixel into our UAV (space-2 u0; no variant declares any UAV).
+            // After the gloss line: store (gloss, 1) at the pixel into our UAV at space-2 u0.
+            // No variant declares a UAV.
             if (mip_lines != 1)
                 return "the reflection mip line (the final gloss) not found once";
             for (size_t i = 0; i < n; ++i)
@@ -1249,11 +1282,116 @@ struct planner
         return nullptr;
     }
 
-    // Indirect lighting. Right after the ambient multiply (mul X.m3, occlusion, ambient irradiance; 5859 line 1108), before
-    // the luminance dp3, the CB1[1][8] gains and the albedo multiply:
+    // Screen-space sun shadows. The sun shadow site is the instruction that makes the sun's visibility,
+    // `min rS.c, rS.c, CB0[0][99].x`, after min(shadow map, contact) of the mask at space-2 t3.
+    // There the shadow becomes
+    //     S' = min(S, sat(1 - o)),    o from channel x of our texture at space-2 t<reg>, 0 where we have nothing.
+    // Everything after that site uses S' where the game used S. The sunlit variants multiply it into the sun's direct
+    // diffuse, specular and translucency only. The Sunlight occlusion multiply comes after, so it scales min(S, ours).
+    // An AFTER edit at the same index stays after this replacement. A null view reads 0 and changes nothing. One new
+    // temp pr.temps + 12. Range id max + 6.
+    const char *sun_ss(uint32_t reg)
+    {
+        const size_t n = ins().size();
+        const uint32_t td = pr.temps + 12;
+        long shadow = -1;
+        int found = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const instr &in = ins()[i];
+            if (arith(in, OP_MIN, 3) && is_temp(in.ops[0]) && comps(in.ops[0]).size() == 1 &&
+                temp_is(in.ops[1], in.ops[0].index[0], comps(in.ops[0])) && cb_is(in.ops[2], 0, 0, 99) &&
+                in.ops[2].modifier == 0 && comps(in.ops[2]) == "x")
+            {
+                if (shadow < 0)
+                    shadow = long(i);
+                ++found;
+            }
+        }
+        if (shadow < 0)
+            return LIGHT_SSS_NO_SUN;
+        if (found > 1)
+            return "sun shadow site found more than once";
+        for (const edit &e : edits)
+            if (e.index == size_t(shadow) && e.kind == REPLACE)
+                return "the sun shadow site is replaced by another edit";
+        const instr &si_shadow = ins()[size_t(shadow)];
+        const uint32_t rs = si_shadow.ops[0].index[0];
+        const char cs = comps(si_shadow.ops[0])[0];
+        // Our texture: declaration and read, as the indirect light makes its own (the albedo sample's uv line and the
+        // sample with our register).
+        auto plain_temp = [](const operand &o) { return is_temp(o) && o.modifier == 0; };
+        uint32_t max_id = 0;
+        long dfirst = -1, last = -1;
+        for (const program::srv &r : pr.srvs)
+        {
+            max_id = std::max(max_id, r.id);
+            if (r.space == 2 && r.lower <= reg && reg <= r.upper)
+                return "the register is declared already";
+            const uint32_t *dt = pr.tokens.data() + ins()[r.index].at;
+            if (r.op == OP_DCL_RESOURCE && r.space == 2 && (dt[0] >> 11 & 0x1F) == 3 && dt[pr.sizes[r.index] - 2] == 0x5555)
+            {
+                if (dfirst < 0)
+                    dfirst = long(r.index);
+                last = long(r.index);
+            }
+        }
+        if (pr.srvs.empty())
+            return "no shader resource declarations";
+        tokens dcl = {0x07001858u, 0x307e46u, 0, 0, 0, 0x5555u, 2};
+        if (dfirst >= 0)
+            dcl = original(size_t(dfirst));
+        else
+            for (const program::srv &r : pr.srvs)
+                last = std::max(last, long(r.index));
+        if (dcl.size() != 7 || dcl[1] != 0x307e46 || dcl[6] != 2)
+            return "no space-2 texture declaration to copy";
+        dcl[2] = max_id + 6;
+        dcl[3] = dcl[4] = reg;
+        long sample = -1;
+        for (size_t i = 1; i < n && sample < 0; ++i)
+        {
+            const instr &in = ins()[i];
+            if (in.op != OP_SAMPLE_L || !in.plain || in.sat || in.ops.size() != 5)
+                continue;
+            const operand &dst_o = in.ops[0], &uv = in.ops[1], &res = in.ops[2], &smp = in.ops[3], &lod = in.ops[4];
+            if (!temp_is(dst_o, dst_o.index[0], "xyzw") || dst_o.mode != 0 || !plain_temp(uv) || uv.mode != 1 ||
+                comps(uv) != "xyxx" || res.type != T_RESOURCE || res.dims != 2 || !res.simple || res.modifier != 0 ||
+                res.index[1] != 6 || res.mode != 1 || comps(res) != "xyzw" || smp.type != 6 || smp.dims != 2 ||
+                !smp.simple || smp.modifier != 0 || smp.index[1] != 0 || lod.type != T_IMM32 || lod.ncomp != 1 ||
+                lod.modifier != 0 || pr.tokens[lod.begin + 1] != 0)
+                continue;
+            const instr &m = ins()[i - 1];
+            if (arith(m, OP_MUL, 3) && temp_is(m.ops[0], 0, "xy") && m.ops[0].mode == 0 && m.ops[1].type == 1 &&
+                m.ops[1].dims == 1 && m.ops[1].simple && m.ops[1].index[0] == 0 && m.ops[1].modifier == 0 &&
+                m.ops[1].mode == 1 && comps(m.ops[1]) == "xyxx" && cb_is(m.ops[2], 2, 0, 52) &&
+                m.ops[2].modifier == 0 && m.ops[2].mode == 1 && comps(m.ops[2]) == "xyxx")
+                sample = long(i);
+        }
+        if (sample < 0)
+            return "albedo sample not found";
+        const instr &si = ins()[sample];
+        tokens read = renamed(size_t(sample), si.ops[0].index[0], td, si.ops[1].index[0], td);
+        const size_t res_at = si.ops[2].begin - si.at;
+        if ((read[res_at] & 0xFFFFF000u) != 0x00207000u)
+            return "albedo sample has an unknown form";
+        read[res_at + 1] = max_id + 6;
+        read[res_at + 2] = reg;
+        // The edits, all checks passed: the site itself, then the uv, our texel, 1 - o and the min.
+        edits.push_back({size_t(shadow), REPLACE,
+                         {original(size_t(shadow)), renamed(size_t(sample - 1), 0, td, 0, td), read,
+                          make(OP_ADD, true, {dst(td, "x"), sel(td, 'x', 1), lit(1.0f)}),
+                          make(OP_MIN, false, {dst(rs, std::string(1, cs)), sel(rs, cs), sel(td, 'x')})}});
+        edits.push_back({size_t(last), AFTER, {dcl}});
+        s.sss_in = true;
+        return nullptr;
+    }
+
+    // Indirect lighting. Right after the ambient multiply mul X.m3, occlusion, ambient irradiance. That is before the
+    // luminance dp3, the CB1[1][8] gains and the albedo multiply:
     //     X' = X - X sat(-a) + rgb / E,    (rgb, a) from our texture at space-2 t<reg>, E the shader's own exposure.
     // a >= 0 (our visibility) keeps the game's X. Where the texture holds 0 this is X - X x 0 + 0 / E = X. One new
-    // temp (pr.temps), the one the AO edits share; it is free at this line. With the surface reflections in the same
+    // temp, pr.temps. The AO edits share it and it is free at this line. With the surface reflections in the same
     // copy our declaration takes a range id after theirs.
     const char *ssil(uint32_t reg, bool after_ssr2)
     {
@@ -1402,8 +1540,8 @@ struct planner
                 f = k;
         if (keep_a)
         {
-            // n_raw in nb, n_occ in q, M in mb, all laid out like X (bounce_copy). u.w = a. valid = a >= 0.5 (we
-            // have a value), V = sat(a - 1), c' = (1 - V) valid.
+            // n_raw in nb, n_occ in q, M in mb, all laid out like X by bounce_copy. u.w = a. valid = a >= 0.5, set
+            // where we have a value. V = sat(a - 1). c' = (1 - V) valid.
             code.push_back(make(OP_GE, false, {dst(u, "z"), sel(u, 'w'), lit(0.5f)}));
             code.push_back(make(OP_AND, false, {dst(u, "z"), sel(u, 'z'), lit(1.0f)}));
             code.push_back(make(OP_ADD, true, {dst(u, "w"), sel(u, 'w'), lit(-1.0f)}));
@@ -1411,9 +1549,19 @@ struct planner
             code.push_back(make(OP_MUL, false, {dst(u, "w"), sel(u, 'w'), sel(u, 'z')}));
             if (s.material_min_in)
             {
-                // n_occ min(M, V) / min(M, A) - n_occ, times valid (V valid in nb.f; valid 0 makes it 0).
+                // n_occ min(M, V) / min(M, A) - n_occ, times valid. V valid goes in nb.f, so valid 0 makes it 0.
                 const uint32_t aa = pr.temps + 5;
                 code.push_back(make(OP_ADD, false, {dst(nb, std::string(1, f)), sel(u, 'z'), sel(u, 'w', 1)}));
+                // The game's lift on V too: V' valid = V valid + w (1 - V) valid. w saved at the lift.
+                if (v.ssil_wet && s.wet_at >= 0 && s.wet_op != 0 && same_block(size_t(s.wet_at), at))
+                {
+                    const uint32_t wr = pr.temps + 13;
+                    edits.push_back({size_t(s.wet_at), BEFORE,
+                                     {make(OP_MOV, false, {dst(wr, "x"), copy(ins()[size_t(s.wet_at)].ops[size_t(s.wet_op)])})}});
+                    code.push_back(make(OP_MAD, false, {dst(nb, std::string(1, f)), sel(wr, 'x'), sel(u, 'w'),
+                                                        sel(nb, f)}));
+                    s.wet_in = true;
+                }
                 code.push_back(make(OP_MIN, false, {dst(aa, m3), swz(mb, "xyzw"), swz(aa, "xyzw")}));
                 code.push_back(make(OP_MAX, false, {dst(aa, m3), swz(aa, "xyzw"), lit(1e-4f)}));
                 code.push_back(make(OP_MIN, false, {dst(mb, m3), swz(mb, "xyzw"), swz(nb, std::string(4, f))}));
@@ -1429,11 +1577,49 @@ struct planner
         return nullptr;
     }
 
-    // The ambient gain after the site (5859 lines 1110-1133): l = mad(a, CB1[1][8].z, b); if CB1[1][9].x < l a curve H
-    // (G = 1), else G = max(exp(-0.005 / l) x rational(1 / l), 1) (H = 1). G scales the ambient diffuse, H everything.
-    // Where the game's ambient is near 0, G reaches hundreds and turned ours into bright fringes. So ours is divided
-    // by G x H after the endif, and the luminance dp3 after the site (o1.x) gets the game's own lum X back. Temps:
-    // k = pr.temps + 6 (ours), f = pr.temps + 7. Pattern not found: the variant keeps ours as before.
+    // The lift mad at i: mad X.c, p, q, A.c. One of p, q is 1 - A: a scalar temp whose last writer before i is
+    // add r, -A.c, l(1.0) or add r, l(1.0), -A.c. The other is the weight w. Returns its operand (1 or 2), 0 if
+    // neither is 1 - A.
+    int lift_weight(size_t i, uint32_t a, char c) const
+    {
+        auto is_one = [&](const operand &o) {
+            return o.type == T_IMM32 && o.ncomp == 1 && o.modifier == 0 && pr.tokens[o.begin + 1] == bits(1.0f);
+        };
+        auto neg_a = [&](const operand &o) {
+            return is_temp(o) && o.index[0] == a && o.modifier == 1 && comps(o).size() == 1 && comps(o)[0] == c;
+        };
+        for (int k = 1; k <= 2; ++k)
+        {
+            const operand &o = ins()[i].ops[size_t(k)];
+            if (!is_temp(o) || o.modifier != 0 || comps(o).size() != 1)
+                continue;
+            const uint32_t r = o.index[0];
+            const char rc = comps(o)[0];
+            long w = -1;
+            for (long j = long(i) - 1; j >= 0 && w < 0; --j)
+                if (writes(ins()[size_t(j)], r, rc))
+                    w = j;
+            if (w < 0)
+                continue;
+            const instr &m = ins()[size_t(w)];
+            if (arith(m, OP_ADD, 3) && comps(m.ops[0]).size() == 1 && same_block(size_t(w), i) &&
+                ((neg_a(m.ops[1]) && is_one(m.ops[2])) || (is_one(m.ops[1]) && neg_a(m.ops[2]))))
+            {
+                bool moved = false; // A written between the add and the mad
+                for (size_t j = size_t(w) + 1; j < i && !moved; ++j)
+                    moved = writes(ins()[j], a, c);
+                if (!moved)
+                    return 3 - k;
+            }
+        }
+        return 0;
+    }
+
+    // The ambient gain after the site. l = mad(a, CB1[1][8].z, b). If CB1[1][9].x < l a curve H applies and G = 1.
+    // Else G = max(exp(-0.005 / l) x rational(1 / l), 1) and H = 1. G scales the ambient diffuse, H everything.
+    // Where the game's ambient is near 0, G reaches hundreds and would turn ours into bright fringes. So ours is
+    // divided by G x H after the endif. The luminance dp3 after the site (o1.x) gets the game's own lum X back.
+    // Temps: k = pr.temps + 6 for ours, f = pr.temps + 7. Pattern not found: the game's gain scales ours too.
     void gain_edits(size_t at, uint32_t x, const std::string &m3, const std::string &sw, uint32_t t,
                     std::vector<tokens> &code)
     {
@@ -1561,6 +1747,8 @@ struct planner
             if (arith(in, OP_MAD, 4) && is_temp(in.ops[0]) && comps(in.ops[0]).size() == 1 &&
                 one_word(in.ops[1]) && one_word(in.ops[2]) && temp_is(in.ops[3], a, std::string(1, c)))
             {
+                s.wet_at = long(i);
+                s.wet_op = lift_weight(i, a, c);
                 a = in.ops[0].index[0];
                 c = comps(in.ops[0])[0];
                 break;
@@ -1820,9 +2008,9 @@ struct planner
         }
 
         // Sky light: the SH sky irradiance, finished by mad X.<3 comps>, CB1[1][6].<swizzle>, any, X.<swizzle>.
-        // Every variant evaluates it, some up to three times. Its luminance tells day from night. Measured
-        // 2026-11-21: night ~1e-6, dusk ~0.1, clear day 3..10. The scale blends from the night value to the
-        // day value on a log scale: w = saturate(log2(L) / log2(1e4) + 1), night below 1e-4, day above 1.
+        // Every variant evaluates it, some up to three times. Its luminance tells day from night. Measured: night
+        // ~1e-6, dusk ~0.1, clear day 3..10. The scale blends from the night value to the day value on a log scale:
+        // w = saturate(log2(L) / log2(1e4) + 1), night below 1e-4, day above 1.
         for (size_t i = 0; i < n; ++i)
         {
             const instr &in = ins()[i];
@@ -1858,7 +2046,7 @@ const char *plan(const program &pr, const light_values &v, light_support &s, std
         edits.clear();
         s.bounce_copy_in = false;
         if (v.ssil != 0)
-            s.bounce_missing = failed; // the AO edits can't go in: the copy has none of their sites
+            s.bounce_missing = failed; // the copy has none of the AO sites
     }
     std::vector<edit> spare;
     const size_t before_ssr2 = edits.size();
@@ -1868,11 +2056,12 @@ const char *plan(const program &pr, const light_values &v, light_support &s, std
     {
         // A failed check may have planned part of it already.
         edits.resize(before_ssr2);
-        if (v.ssil == 0)
+        if (v.ssil == 0 && v.sss == 0)
             return s.ssr2_missing;
     }
     s.ssr2_in = v.ssr2 != 0 && s.ssr2_missing == nullptr;
-    // Indirect light goes in on its own where the reflections can't (no probe reflection, other forms): the ambient site is in all 541.
+    s.spec_occ_in = s.spec_occ_in && s.ssr2_in;
+    // Indirect light goes in on its own where the reflections can't. The ambient site is in all 541 variants.
     std::vector<edit> spare2;
     const size_t before_ssil = edits.size();
     planner r{pr, v, s, v.ssil != 0 ? edits : spare2};
@@ -1880,13 +2069,29 @@ const char *plan(const program &pr, const light_values &v, light_support &s, std
     if (v.ssil != 0 && s.ssil_missing != nullptr)
     {
         edits.resize(before_ssil);
-        if (!s.ssr2_in)
+        if (!s.ssr2_in && v.sss == 0)
             return s.ssil_missing;
     }
     s.ssil_in = v.ssil != 0 && s.ssil_missing == nullptr;
+    s.wet_in = s.wet_in && s.ssil_in;
     s.gain_in = s.gain_in && s.ssil_in;
-    if (s.ssr2_in || s.ssil_in)
+    // Screen-space sun shadows go in on their own or with any of the above. Every sunlit variant has the site.
+    std::vector<edit> spare3;
+    const size_t before_sss = edits.size();
+    planner w{pr, v, s, v.sss != 0 ? edits : spare3};
+    s.sss_missing = w.sun_ss(v.sss != 0 ? v.sss : LIGHT_SSS_REGISTER);
+    if (v.sss != 0 && s.sss_missing != nullptr)
+        edits.resize(before_sss);
+    s.sss_in = v.sss != 0 && s.sss_missing == nullptr;
+    if (s.ssr2_in || s.ssil_in || s.sss_in)
         return nullptr;
+    // None of ours went in: the first one asked for says why (indirect light, then reflections).
+    if (v.ssil != 0 && s.ssil_missing != nullptr && (v.ssr2 != 0 || v.sss != 0))
+        return s.ssil_missing;
+    if (v.ssr2 != 0 && s.ssr2_missing != nullptr && v.sss != 0)
+        return s.ssr2_missing;
+    if (v.sss != 0)
+        return s.sss_missing;
     return failed;
 }
 } // namespace
@@ -1907,7 +2112,7 @@ bool light_is_candidate(const uint8_t *code, size_t size)
 
 bool light_changes(const light_values &v)
 {
-    if (v.ssr2 != 0 || v.ssil != 0)
+    if (v.ssr2 != 0 || v.ssil != 0 || v.sss != 0)
         return true;
     return v.blend != 0.0f || v.sun != 0.0f || v.bounce != 1.0f || v.sky != 1.0f || v.sky_night != 1.0f ||
            v.contact != 1.0f;
@@ -1970,6 +2175,10 @@ bool light_patch(const uint8_t *code, size_t size, const light_values &v, std::v
         list[pr.temps_at][1] = pr.temps + 6; // the bounce copy uses four more
     if (s.gain_in)
         list[pr.temps_at][1] = pr.temps + 8; // the gain edits use two more
+    if (s.sss_in)
+        list[pr.temps_at][1] = pr.temps + 13; // the screen-space sun shadow uses pr.temps + 12
+    if (s.wet_in)
+        list[pr.temps_at][1] = pr.temps + 14; // the lift's weight w in pr.temps + 13
     // Back to front. Two edits at one index: the replacement first, then what goes before it.
     std::stable_sort(edits.begin(), edits.end(), [](const edit &x, const edit &y) {
         return x.index != y.index ? x.index > y.index : x.kind < y.kind;

@@ -1,5 +1,5 @@
-// The scene hook's shared passes: camera block, linear depth (full and a plain half-res mip), decoded
-// normals, the forward-depth pyramid, the lit colour capture with mips, and the one temporal accumulation shader.
+// The scene hook's shared passes: camera block, linear depth at full and half resolution, decoded normals, the
+// forward-depth pyramid, the lit color capture with mips and the shared temporal accumulation.
 // Compiled by fxc at build time (cs_5_1) into headers that scene_inject.cpp embeds.
 
 #include "common.hlsli"
@@ -90,7 +90,7 @@ RWTexture2D<float4> NormalsOut : register(u1);    // world normal, w roughness (
 RWTexture2D<float> PyramidOut : register(u2);     // forward depth, mip 0
 RWTexture2D<float2> MotionOut : register(u3);     // uv offset to the previous frame (previous = uv - offset)
 RWTexture2D<float4> GlossBefore : register(u4);   // the lighting's export of the previous frame: gloss, drawn
-RWTexture2D<float4> GlossNow : register(u5);      // cleared here; this frame's lighting writes it
+RWTexture2D<float4> GlossNow : register(u5);      // cleared here, this frame's lighting writes it
 
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(8, 8, 1)]
@@ -108,9 +108,9 @@ void CSPrepare(uint3 id : SV_DispatchThreadID)
     LinearDepthOut[id.xy] = dist;
     PyramidOut[id.xy] = sky ? 1.0 : forward_depth(d, reversed);
     // Motion: the game's where bound, else the camera's (sky as a far point).
-    // A camera standing still (photo mode freezes the scene) uses the camera's own motion, zero: the
-    // game's vectors there are stale or jittering and made wet armour flicker under our reflection. In play the
-    // camera always moves a little and the game's vectors are used.
+    // A camera standing still uses its own motion, which is zero. Photo mode freezes the scene and the game's
+    // vectors there are stale or jitter, which makes wet armor flicker under our reflection. In play the camera
+    // always moves a little and the game's vectors are used.
     const float3 p = ray_of(rows(Cam, CAM_INV_VP), uv) * (sky ? 1e5 : dist);
     const float2 camera_motion = uv - reproject(Cam, p).uv;
     const bool camera_still = length(camera_motion * float2(P0.xy)) < 0.01;
@@ -119,11 +119,11 @@ void CSPrepare(uint3 id : SV_DispatchThreadID)
         motion = decode_motion(GameMotion.Load(int3(id.xy, 0)).xyz);
     MotionOut[id.xy] = motion;
 
-    // Roughness and the reflects mask, exactly as the game's lighting used them: each patched variant stores the
-    // gloss its probe reads (after every class, snow and puddle path) and a 1 at the pixel (FLAG_GLOSS). Read from
-    // the previous frame's export where this pixel was. A pixel no patched variant drew (no probe reflection there:
-    // sky, foliage translucency classes, forward shaders, variants without ambient specular) stays 0: not ours.
-    // Without the export: t8.y and every lit pixel.
+    // Roughness and the reflects mask as the game's lighting uses them. With FLAG_GLOSS each patched variant
+    // stores the gloss its probe reads, after every class, snow and puddle path, and a 1 at the pixel. It is read
+    // from the previous frame's export where this pixel was. Pixels no patched variant drew stay 0 and are not
+    // ours: sky, foliage translucency classes, forward shaders, variants without ambient specular.
+    // Without the export we use t8.y and every lit pixel.
     float gloss = GameMaterial.Load(int3(id.xy, 0)).y;
     bool reflects = !sky;
     if ((P2.y & FLAG_GLOSS) != 0)
@@ -174,7 +174,7 @@ void CSPyramidDown(uint3 id : SV_DispatchThreadID)
     FloatTarget[id.xy] = m;
 }
 
-// ---------------------------------------------------------------- the lit colour capture
+// ---------------------------------------------------------------- the lit color capture
 
 Texture2D<float4> Lit : register(t0);
 
@@ -192,7 +192,7 @@ void CSCapture(uint3 id : SV_DispatchThreadID)
     ColourTarget[id.xy] = float4(c, 1.0);
 }
 
-// Box mips of the capture (for rough reflections and wide indirect light).
+// Box mips of the capture, for rough reflections and wide indirect light.
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(8, 8, 1)]
 void CSCaptureDown(uint3 id : SV_DispatchThreadID)

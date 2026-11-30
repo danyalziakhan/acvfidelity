@@ -1,26 +1,23 @@
 #pragma once
 
-// The scene hook. Lets our own compute passes run inside the game's frame and feeds their results to the scene
+// The scene hook. It runs our compute passes inside the game's frame and feeds their results to the scene
 // lighting. The surface reflections (ssr2.cpp) and the indirect lighting (ssil.cpp) use it.
 //
-// What it does:
-// - Has its own shader-visible CBV/SRV/UAV heap. The game's is at the device's limit (1000000 descriptors) and
-//   the game writes all of it as a ring, so there is no room there. Our passes and every scene-lighting draw that
-//   reads our textures run with our heap set (beside the game's sampler heap). For such a draw every view table of
-//   the lighting is copied into our heap (once a frame per game table). Before any other GPU work on that list
-//   (a draw, dispatch, table bind, UAV clear, close) the game's heaps and all its tables are set back.
-// - Right before the first scene-lighting draw of a frame (the G-buffer is final there) it runs the shared
-//   passes, then every registered pass, on the game's command list. Our root signature and pipelines are set
-//   with native calls. The game's compute root state and pipeline are set back afterwards.
-// - Shared passes: the camera block (current, inverse, previous view-projection, camera positions, exposure and
-//   last frame's exposure, cut detection), linear depth at full and half resolution (a plain mip 1), decoded
-//   normals with roughness, the forward-depth pyramid, and the lit colour capture.
-// - The lit colour capture: when the lighting's render target is replaced on that list (or the list is closed)
-//   after scene-lighting draws, the target is copied to an RGBA16F texture with a mip chain, in exposed units.
-// - At every scene-lighting draw with a patched copy ready: the copied space-2 table holds our two textures at
-//   t14 (slot 0) and t15 (slot 1, a null view until a pass sets it), and the copy of the lighting pipeline that
-//   reads them is bound. Anything not found: the game's own (or the AO copy) stays bound with the game's heaps,
-//   and the reason is logged once.
+// - It has its own shader-visible CBV/SRV/UAV heap. The game's heap is at the device limit of 1000000
+//   descriptors and the game writes all of it as a ring. Our passes and every scene-lighting draw that reads our
+//   textures run with our heap set, beside the game's sampler heap. For such a draw every view table of the
+//   lighting is copied into our heap, once a frame per game table. Before any other GPU work on that list the
+//   game's heaps and tables are set back.
+// - Right before the first scene-lighting draw of a frame it runs the shared passes, then every registered pass,
+//   on the game's command list. The G-buffer is final there. Our root signature and pipelines are set with native
+//   calls. The game's compute root state and pipeline are set back afterwards.
+// - Shared passes: the camera block, linear depth at full and half resolution, decoded normals with roughness,
+//   the forward-depth pyramid and the lit color capture.
+// - Lit color capture: when the lighting's render target is replaced on that list after scene-lighting draws, or
+//   the list is closed, the target is copied to an RGBA16F texture with mips, in exposed units.
+// - At every scene-lighting draw with a patched copy ready, the copied space-2 table holds our textures at t14
+//   (slot 0) and t15 (slot 1) and the patched lighting pipeline is bound. If anything is missing, the game's own
+//   pipeline or the AO copy stays bound with the game's heaps. The reason is logged once.
 
 #include <d3d12.h>
 
@@ -39,6 +36,7 @@ struct texture
     uint32_t width = 0, height = 0, mips = 1;
     bool output = false; // read by the lighting's pixel shaders too
     bool uav_home = false; // written by the lighting's pixel shaders (its canonical state is unordered access)
+    bool buffer = false;   // a structured buffer of `width` float4 rows, not a texture (SRV only)
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 };
 
@@ -51,6 +49,7 @@ enum input : uint32_t
     INPUT_ALBEDO,   // s1 t6
     INPUT_EXPOSURE, // s1 t0, structured, stride 4
     INPUT_MOTION,   // the game's packed motion vectors, found at its AO history pass (space-4 t4 there)
+    INPUT_AO,       // s2 t3: the game's sun shadow mask the lighting reads, when it has the G-buffer's size
     INPUT_COUNT
 };
 
@@ -107,30 +106,38 @@ struct shared_set
     texture *depth_now, *depth_before; // linear depth (m), mip 0 full, mip 1 half (plain)
     texture *normals;                  // world normal, w roughness, -1 sky
     texture *pyramid;                  // forward depth, nearest per texel, every mip
-    texture *capture;                  // last frame's lit colour, exposed units, mips
-    texture *motion;                   // uv offset to the previous frame (previous = uv - offset): the game's motion
-                                       // vectors where found, else the camera's
-    texture *lighting_export;          // RGBA16F, written by the patched lighting last frame at space-2 u0 (the
-                                       // reflections' gloss export); bind it as a UAV (its home state)
+    texture *capture;                  // last frame's lit color, exposed units, mips
+    texture *motion;                   // uv offset to the previous frame, previous = uv - offset. The game's
+                                       // motion vectors where found, else the camera's.
+    texture *lighting_export;          // RGBA16F gloss export, written by the patched lighting last frame at
+                                       // space-2 u0. Bind it as a UAV, its home state.
 };
 
 
-// The users of the hook: each switches it on and off for itself. The hook runs while any user has it on.
-const uint32_t USER_SSR2 = 0, USER_SSIL = 1, USERS = 2;
+// Each user switches the hook on and off for itself. It runs while any user has it on.
+const uint32_t USER_SSR2 = 0, USER_SSIL = 1, USER_SSS = 2, USERS = 3;
 
 // Registered once by a user of the hook. Called once a frame after the shared passes, on the game's list.
 typedef void (*pass_fn)(const frame &f, const shared_set &s);
 void add_pass(pass_fn fn);
-// Slot 0 is space-2 t14 of the lighting, slot 1 t15. nullptr binds a null view there.
+// Slot 0 is space-2 t14 of the lighting, slot 1 t15, slot 2 t12, slot 3 t4 (screen-space shadow occlusion).
+// Slots 2 and 3 only where the table reaches them. nullptr binds a null view.
 void set_output(uint32_t slot, texture *t);
+// True when the sun's constants were found at this frame's run and bound to our passes at b2. They are the
+// lighting's b0 space 3: [0].xyz direction toward the light in world axes, [1].xyz color. Otherwise b2 holds our
+// camera block.
+bool has_light_constants();
+// True when this frame's run found the game input i. A pass may bind it either way: a missing one is a null view.
+bool has_input(input i);
 
 // (Re)creates a texture when its size or format changes. True when it was made new (no history in it).
 bool make_texture(texture &t, DXGI_FORMAT format, uint32_t width, uint32_t height, uint32_t mips, bool output);
 // Our pipeline for embedded DXBC (cached by address).
 ID3D12PipelineState *pipeline(const void *code, size_t size);
 // Records one dispatch: transitions, a fresh pair of tables in our heap, root constants (16 values), the game's
-// view constants on b1. Our textures go back to their canonical state when the batch ends.
-void dispatch(const frame &f, ID3D12PipelineState *pso, std::initializer_list<view> srvs,
+// view constants on b1. Our textures go back to their canonical state when the batch ends. False when nothing was
+// recorded: no pipeline, the frame's slice of our heap is full or the hook is off after an error.
+bool dispatch(const frame &f, ID3D12PipelineState *pso, std::initializer_list<view> srvs,
               std::initializer_list<view> uavs, const uint32_t constants[16], uint32_t groups_x, uint32_t groups_y);
 // The shared temporal accumulation (scene.hlsl CSTemporal) at a pass size that matches linear depth mip
 // `depth_mip`: signal + history -> new history and history length.
@@ -141,7 +148,20 @@ void temporal(const frame &f, const shared_set &s, texture &signal, texture &his
 void register_events(); // at load: the heap hook needs init_device
 void unregister_events();
 void present(); // once a frame
-void enable(bool on);   // off by default; = enable_for(USER_SSR2, on)
+void enable(bool on);   // off by default. Same as enable_for(USER_SSR2, on).
 void enable_for(uint32_t user, bool on);
 bool enabled();
+// The water trace's depth pyramid for Skip empty steps and Fill misses. At every draw of a water trace that has a
+// pyramid copy (ssr_trace_pyramid), on the game's list right before the draw: our min/max pyramid of the trace's
+// depth (s4 t3) is built, the trace's view tables are copied into our heap with the pyramid in that slot, and the
+// pyramid copy is bound. Any missing piece keeps the plain copy with the game's heaps. The reason is logged once.
+// Independent of enable_for.
+void wpyr_enable(bool on);
+// The water's environment fallback. Strength 0 is off. While on, at every water trace draw the pyramid route serves:
+// a map of what the screen showed around the camera is updated from the trace's scene color (once a frame) and the
+// trace's rays are written. At the water resolve, misses and faded edges of our copy of the trace's color take that
+// map along their ray, and the resolve reads our copy. Smoothing is the trace's own (the Smoothing setting). Any
+// missing piece keeps the game's bindings. The reason is logged once. Views: the past views too (wmv.hlsl): a ring of
+// earlier views of the scene the misses are marched through after the map.
+void wenv_set(float strength, float smoothing, bool views);
 } // namespace scene

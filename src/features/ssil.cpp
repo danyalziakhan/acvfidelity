@@ -1,13 +1,16 @@
 // Screen-space indirect light. The shaders are in shaders/ssil.hlsl. The passes, per frame, after the scene hook's
 // shared ones:
-//   trace (bitmask slices over linear depth, colour from last frame's capture at newly occluded sectors)
+//   trace (bitmask slices over linear depth, color from last frame's capture at newly occluded sectors)
 //   -> our own temporal accumulation (no history clamp) -> a-trous passes -> final (upsample, strength)
 //   -> the texture the patched lighting reads at space-2 t15.
+// With specular occlusion the trace also sums how much of the reflection lobe its bitmask finds open
+//   -> running means (SSILSpec) -> full size -> the texture the patched lighting reads at space-2 t12. It darkens the
+//   game's probe reflection by the occluded share (light_patch.h light_values::spec_occ).
 //
-// No double count: the game's AO already removes the probe bounce and sky light in the occluded part of the
-// hemisphere (its AO multiplies both). Our light comes only from the sectors the trace finds occluded. So it refills
-// that part and adds nothing where our visibility is 1. Our visibility replaces the game's screen AO in the game's
-// own occlusion of its bounce light (light_patch.h).
+// No double count. The game's AO multiplies the probe bounce and sky light, so they are already gone in the occluded
+// part of the hemisphere. Our light comes only from the sectors the trace finds occluded. It refills that part and
+// adds nothing where our visibility is 1. Our visibility replaces the game's screen AO in the game's own occlusion of
+// its bounce light (light_patch.h).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -22,6 +25,7 @@
 #include "scene_inject.h"
 
 #include "SSILFinal.h"
+#include "SSILSpec.h"
 #include "SSILSpatial.h"
 #include "SSILTemporal.h"
 #include "SSILTrace.h"
@@ -37,17 +41,17 @@ const param_def SSIL_DEFS[SSIL_PARAMS] = {
      "It also takes over the game's screen-space AO in shade.",
      0.0f, 0.0f, 10.0f, "%.2f", false, false, false},
     // The thickness follows the ambient occlusion section: one visibility for the whole hemisphere.
-    {"Radius", "Radius", "How far a surface may be to light a spot. More costs more.", 2.0f, 0.25f,
+    {"Radius", "Radius", "How far a surface may be to light a spot. Larger costs more GPU time.", 2.0f, 0.25f,
      8.0f, "%.2f m", false, false, false},
-    {"Steps", "Steps", "Samples along each direction. More gives steadier light and costs more.", 12.0f, 2.0f, 32.0f, "%.0f", true,
+    {"Steps", "Steps", "Samples along each direction. More gives steadier light and costs more GPU time.", 12.0f, 2.0f, 64.0f, "%.0f", true,
      false, false},
-    {"Directions", "Directions", "Directions each pixel searches. More gives steadier light and costs more.", 2.0f,
+    {"Directions", "Directions", "Directions each pixel searches. More gives steadier light and costs more GPU time.", 2.0f,
      1.0f, 8.0f, "%.0f", true, false, false},
     {"Scale", "Resolution", nullptr, 0.5f, 0.5f, 1.0f, "%.2f", false, false, true},
     {"History", "History length", nullptr, 16.0f, 1.0f, 64.0f, "%.0f", true, false, true},
-    {"Cap", "Brightness cap", nullptr, 8.0f, 0.1f, 1000.0f, "%.1f", false, false, true},
+    {"Cap", "Brightness cap", nullptr, 32.0f, 0.1f, 1000.0f, "%.1f", false, false, true},
     {"Blend", "History blend", nullptr, 0.05f, 0.01f, 1.0f, "%.2f", false, false, true},
-    {"Falloff", "Falloff start", nullptr, 0.7f, 0.0f, 1.0f, "%.2f", false, false, true},
+    {"Falloff", "Falloff start", nullptr, 1.0f, 0.0f, 1.0f, "%.2f", false, false, true},
     {"Spread", "Step spread", nullptr, 1.4f, 1.0f, 3.0f, "%.2f", false, false, true},
     {"Facing", "Back-face band", nullptr, 0.1f, 0.0f, 1.0f, "%.2f", false, false, true},
     {"Passes", "Blur passes", nullptr, 2.0f, 0.0f, 3.0f, "%.0f", true, false, true},
@@ -58,22 +62,44 @@ const param_def SSIL_DEFS[SSIL_PARAMS] = {
 
 // Game is the game's own ambient (Strength 0).
 const float SSIL_PRESET_VALUES[PRESETS][SSIL_PARAMS] = {
-    {0.0f, 2.0f, 12, 2, 0.5f, 16, 8, 0.05f, 0.7f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
-    {2.8f, 2.0f, 12, 2, 0.5f, 16, 8, 0.05f, 0.7f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
-    {2.3f, 3.0f, 20, 2, 0.5f, 16, 8, 0.05f, 0.7f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
-    {2.0f, 4.0f, 32, 2, 0.5f, 16, 8, 0.05f, 0.7f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
+    {0.0f, 2.0f, 12, 2, 0.5f, 16, 32, 0.05f, 1.0f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
+    {2.8f, 2.0f, 16, 2, 0.5f, 16, 32, 0.05f, 1.0f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
+    {2.3f, 3.0f, 32, 2, 0.5f, 16, 32, 0.05f, 1.0f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
+    {2.0f, 4.0f, 48, 2, 0.5f, 16, 32, 0.05f, 1.0f, 1.4f, 0.1f, 2, 256, 0.02f, 8},
 };
 
 namespace
 {
-const uint32_t FLAG_FIRST = 1, FLAG_HALF = 524288;
+const uint32_t FLAG_FIRST = 1, FLAG_HALF = 524288, FLAG_SPEC = 33554432;
+// The loop gain bound of shaders/ssil.hlsl SSILFinal: our light fed back through the capture is at most this share
+// of what was read, per frame. It keeps the light read back below 1 / (1 - g) = 4 times what the scene sends alone.
+const float LOOP_GAIN = 0.75f;
 
 float g_values[SSIL_PARAMS];
-float g_thickness = 0.35f;
+ssil_ao g_ao;
 bool g_on = false;
 bool g_started = false;
+// The histories start again at the next frame after IL was off. The lobe sums' history starts again when
+// specular occlusion comes back on (spec_ran: it ran last frame).
+bool g_restart = false;
+bool g_spec_ran = false;
 
 scene::texture g_trace, g_history[2], g_length[2], g_ping[2], g_output;
+// Specular occlusion: this frame's lobe sums, their running means, the lighting's t12 texture.
+scene::texture g_spec_trace, g_spec_history[2], g_spec_output;
+float g_spec = 0.0f;       // its strength (0 off)
+bool g_spec_live = false;  // the copies carry it (light_set_spec_occ)
+
+// The copies carry the specular occlusion while it runs.
+void spec_apply()
+{
+    const bool live = g_on && g_spec > 0.0f;
+    if (live == g_spec_live)
+        return;
+    g_spec_live = live;
+    scene::set_output(2, live ? &g_spec_output : nullptr);
+    light_set_spec_occ(live);
+}
 
 uint32_t f2u(float f)
 {
@@ -104,22 +130,46 @@ void pass(const scene::frame &f, const scene::shared_set &s)
     }
     scene::make_texture(g_output, DXGI_FORMAT_R16G16B16A16_FLOAT, f.width, f.height, 1, true);
     scene::set_output(1, &g_output);
+    const bool spec = g_spec > 0.0f;
+    if (spec)
+    {
+        fresh |= scene::make_texture(g_spec_trace, DXGI_FORMAT_R16G16B16A16_FLOAT, tw, th, 1, false);
+        for (int i = 0; i < 2; ++i)
+            fresh |= scene::make_texture(g_spec_history[i], DXGI_FORMAT_R16G16B16A16_FLOAT, tw, th, 1, false);
+        scene::make_texture(g_spec_output, DXGI_FORMAT_R16G16B16A16_FLOAT, f.width, f.height, 1, true);
+    }
 
     scene::frame fr = f;
-    if (fresh)
+    if (fresh || g_restart)
         fr.flags |= FLAG_FIRST;
+    g_restart = false;
+    // The lobe sums' history is stale when specular occlusion comes back on.
+    const uint32_t spec_first = spec && !g_spec_ran ? FLAG_FIRST : 0;
+    g_spec_ran = spec;
     using scene::view;
     const uint32_t slices = uint32_t(v(SSIL_SLICES)), steps = uint32_t(v(SSIL_STEPS));
-    uint32_t c[16] = {tw, th, f.width, f.height, f2u(v(SSIL_RADIUS)), f2u(g_thickness), f2u(v(SSIL_FALLOFF)),
-                      f2u(v(SSIL_SPREAD)), uint32_t(fr.run), fr.flags, depth_mip, slices | steps << 16,
-                      f2u(v(SSIL_CAP)), f2u(v(SSIL_FACING)), f2u(v(SSIL_MAX_PIXELS))};
+    uint32_t c[16] = {tw, th, f.width, f.height, f2u(v(SSIL_RADIUS)), f2u(g_ao.thickness), f2u(v(SSIL_FALLOFF)),
+                      f2u(v(SSIL_SPREAD)), uint32_t(fr.run), fr.flags | (spec ? FLAG_SPEC : 0), 0u,
+                      slices | steps << 16 | depth_mip << 24, f2u(v(SSIL_CAP)), f2u(v(SSIL_FACING)),
+                      f2u(v(SSIL_MAX_PIXELS)), f2u(g_ao.per_distance)};
     const uint32_t gx = (tw + 7) / 8, gy = (th + 7) / 8;
     scene::dispatch(fr, scene::pipeline(SSILTrace, sizeof(SSILTrace)),
                     {view::of(*s.depth_now), view::of(*s.normals), view::of(*s.capture), view::of(*s.motion)},
-                    {view::of(g_trace, 0), view()}, c, gx, gy);
+                    {view::of(g_trace, 0), view(), view(), view(), view(), spec ? view::of(g_spec_trace, 0) : view()},
+                    c, gx, gy);
+    if (spec)
+    {
+        // The lobe sums' running means (shaders/ssil.hlsl SSILSpec, P2.w 0).
+        uint32_t a[16] = {tw, th, f.width, f.height, 0, f2u(v(SSIL_HISTORY)), 0, 0, uint32_t(fr.run),
+                          fr.flags | spec_first, depth_mip, 0};
+        scene::dispatch(fr, scene::pipeline(SSILSpec, sizeof(SSILSpec)),
+                        {view::of(g_spec_trace), view::of(*s.depth_now), view(), view::of(*s.motion),
+                         view::of(g_spec_history[(fr.run + 1) & 1]), view(), view::of(*s.depth_before)},
+                        {view::of(g_spec_history[fr.run & 1], 0)}, a, gx, gy);
+    }
 
     // Our own accumulation without a history clamp (shaders/ssil.hlsl SSILTemporal). A clamp to this frame's
-    // neighbors pulled sparse bright history to 0.
+    // neighbors pulls sparse bright history to 0.
     scene::texture &now = g_history[fr.run & 1], &before = g_history[(fr.run + 1) & 1];
     scene::texture &len_now = g_length[fr.run & 1], &len_before = g_length[(fr.run + 1) & 1];
     {
@@ -143,10 +193,20 @@ void pass(const scene::frame &f, const scene::shared_set &s)
     }
 
     uint32_t u[16] = {f.width, f.height, tw, th, f2u(v(SSIL_STRENGTH)), 0, 0, 0, uint32_t(fr.run),
-                      fr.flags | (half ? FLAG_HALF : 0)};
+                      fr.flags | (half ? FLAG_HALF : 0), 0, 0, f2u(LOOP_GAIN), f2u(g_ao.min_visibility)};
     scene::dispatch(fr, scene::pipeline(SSILFinal, sizeof(SSILFinal)),
-                    {view::of(*src), view::of(*s.depth_now), view::of(*s.normals)}, {view::of(g_output, 0)}, u,
+                    {view::of(*src), view::of(*s.depth_now), view::of(*s.normals), view::from(scene::INPUT_ALBEDO)},
+                    {view::of(g_output, 0)}, u,
                     (f.width + 7) / 8, (f.height + 7) / 8);
+    if (spec)
+    {
+        // The lighting's t12 texture (SSILSpec, P2.w 1).
+        uint32_t k[16] = {f.width, f.height, tw, th, f2u(g_spec), 0, 0, 0, uint32_t(fr.run),
+                          fr.flags | (half ? FLAG_HALF : 0), 0, 1};
+        scene::dispatch(fr, scene::pipeline(SSILSpec, sizeof(SSILSpec)),
+                        {view::of(g_spec_history[fr.run & 1]), view::of(*s.depth_now), view::of(*s.normals)},
+                        {view::of(g_spec_output, 0)}, k, (f.width + 7) / 8, (f.height + 7) / 8);
+    }
 }
 
 void turn(bool on)
@@ -154,14 +214,17 @@ void turn(bool on)
     if (on == g_on)
         return;
     g_on = on;
+    g_restart = on;
+    g_spec_ran = false;
     scene::set_output(1, on ? &g_output : nullptr);
     light_set_ssil(on ? LIGHT_SSIL_REGISTER : 0);
+    spec_apply();
     scene::enable_for(scene::USER_SSIL, on);
     dd_log(reshade::log::level::info, on ? "Indirect lighting: on" : "Indirect lighting: off");
 }
 } // namespace
 
-void ssil_set(const float values[SSIL_PARAMS], float thickness)
+void ssil_set(const float values[SSIL_PARAMS], const ssil_ao &ao)
 {
     for (int i = 0; i < SSIL_PARAMS; ++i)
     {
@@ -170,15 +233,25 @@ void ssil_set(const float values[SSIL_PARAMS], float thickness)
             g_values[i] = std::round(g_values[i]);
     }
     g_values[SSIL_SCALE] = g_values[SSIL_SCALE] < 0.75f ? 0.5f : 1.0f;
-    g_thickness = std::clamp(thickness, 0.01f, 2.0f);
+    g_ao.thickness = std::clamp(ao.thickness, 0.01f, 2.0f);
+    g_ao.per_distance = std::clamp(ao.per_distance, 0.0f, 4.0f);
+    g_ao.min_visibility = std::clamp(ao.min_visibility, 0.0f, 1.0f);
     if (g_started)
         turn(g_values[SSIL_STRENGTH] > 0.0f);
+}
+
+void ssil_set_spec(float strength)
+{
+    g_spec = std::clamp(strength, 0.0f, 1.0f);
+    if (g_started)
+        spec_apply();
 }
 
 void ssil_start()
 {
     g_started = true;
     turn(g_values[SSIL_STRENGTH] > 0.0f);
+    spec_apply();
 }
 
 void ssil_register()

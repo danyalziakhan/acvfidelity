@@ -1,6 +1,6 @@
-// Our screen-space reflections for every glossy surface. The shaders are in shaders/ssr2.hlsl (based on AMD
-// FidelityFX SSSR, MIT license). The passes, per frame, after the scene hook's shared ones:
-//   trace (one GGX ray per pixel over the depth pyramid, colour from last frame's capture)
+// Our screen-space reflections for every glossy surface. The shaders are in shaders/ssr2.hlsl, based on AMD
+// FidelityFX SSSR (MIT license). The passes per frame, after the scene hook's shared ones:
+//   trace (one GGX ray per pixel over the depth pyramid, color from last frame's capture)
 //   -> the shared temporal accumulation -> spatial resolve -> (half scale) depth-aware upsample
 //   -> the texture the patched lighting reads at space-2 t14.
 
@@ -29,31 +29,37 @@ const param_def MAT_DEFS[MAT_PARAMS] = {
     {"Strength", "Strength",
      "How much the screen-space reflection replaces the game's. The game uses 0.", 0.0f, 0.0f,
      1.0f, "%.2f", false, false, false},
-    {"MaxRoughness", "Max roughness", "Rougher surfaces keep the game's reflection.", 0.55f, 0.3f,
+    {"MaxRoughness", "Max roughness", "The roughest surface that gets it. Rougher surfaces keep the game's reflection.", 0.55f, 0.3f,
      0.8f, "%.2f", false, false, false},
-    {"RaySteps", "Ray steps", "How far and how finely each ray searches. More costs more.", 64.0f, 32.0f,
+    {"RaySteps", "Ray steps", "How far and how finely each ray searches. More costs more GPU time.", 64.0f, 32.0f,
      128.0f, "%.0f", true, false, false},
     {"Resolution", "Resolution", "Half, three quarters or full. Higher is sharper and costs more.", 0.5f,
      0.5f, 1.0f, "%.1f", false, false, false},
     {"Fade", "Roughness fade", nullptr, 0.3f, 0.01f, 1.0f, "%.2f", false, false, true},
     {"Thickness", "Thickness", nullptr, 0.3f, 0.01f, 10.0f, "%.2f", false, true, true},
-    {"Trim", "Ray spread", nullptr, 0.7f, 0.0f, 1.0f, "%.2f", false, false, true},
+    {"RaySpread", "Ray spread", "How much of a rough surface's blur the rays cover. 1 is the full blur.\n"
+     "Lower is sharper with less noise.", 0.7f, 0.0f, 1.0f, "%.2f", false, false, false},
     {"Radius", "Blur radius", nullptr, 8.0f, 0.0f, 32.0f, "%.1f", false, false, true},
-    {"Cap", "Brightness cap", nullptr, 32.0f, 1.0f, 1024.0f, "%.0f", false, true, true},
+    {"BrightnessCap", "Brightness cap", "Limits how bright one reflected point can be. Higher keeps bright\n"
+     "reflections. Too high can make single points sparkle.", 32.0f, 1.0f, 1024.0f, "%.0f", false, true,
+     false},
     {"Blend", "History blend", nullptr, 0.08f, 0.01f, 1.0f, "%.2f", false, false, true},
     {"Length", "History length", nullptr, 16.0f, 1.0f, 64.0f, "%.0f", true, false, true},
     {"MoveLow", "Motion fade start", nullptr, 1.0f, 0.0f, 32.0f, "%.1f", false, false, true},
     {"MoveHigh", "Motion fade end", nullptr, 4.0f, 0.0f, 64.0f, "%.1f", false, false, true},
     {"Characters", "Characters reflect", nullptr, 1.0f, 0.0f, 1.0f, "%.0f", true, false, true},
     {"CharacterHits", "Reflect characters", nullptr, 1.0f, 0.0f, 1.0f, "%.0f", true, false, true},
+    {"SpecularOcclusion", "Specular occlusion",
+     "Darkens the game's reflections in directions nearby objects block. The game uses 0.", 0.0f, 0.0f, 1.0f, "%.2f",
+     false, false, false},
 };
 
 // Game is the game's own probe reflection (Strength 0).
 const float MAT_PRESET_VALUES[PRESETS][MAT_PARAMS] = {
-    {0.0f, 0.55f, 64, 0.5f, 0.3f, 0.3f, 0.7f, 8, 32, 0.08f, 16, 1, 4, 1, 1},
-    {0.6f, 0.55f, 48, 0.5f, 0.3f, 0.3f, 0.7f, 8, 32, 0.08f, 16, 1, 4, 1, 1},
-    {0.8f, 0.7f, 64, 0.75f, 0.3f, 0.3f, 0.7f, 8, 32, 0.08f, 16, 1, 4, 1, 1},
-    {1.0f, 0.7f, 96, 1.0f, 0.3f, 0.3f, 0.7f, 8, 32, 0.08f, 16, 1, 4, 1, 1},
+    {0.0f, 0.55f, 64, 0.5f, 0.3f, 0.3f, 0.7f, 8, 32, 0.08f, 16, 1, 4, 1, 1, 0.0f},
+    {0.6f, 0.55f, 48, 0.5f, 0.3f, 0.3f, 1.0f, 8, 128, 0.08f, 16, 1, 4, 1, 1, 1.0f},
+    {0.8f, 0.7f, 64, 0.75f, 0.3f, 0.3f, 1.0f, 8, 128, 0.08f, 16, 1, 4, 1, 1, 1.0f},
+    {1.0f, 0.7f, 96, 1.0f, 0.3f, 0.3f, 1.0f, 8, 128, 0.08f, 16, 1, 4, 1, 1, 1.0f},
 };
 
 namespace
@@ -62,7 +68,7 @@ const uint32_t FLAG_FIRST = 1, FLAG_FINAL = 16, FLAG_CHARACTERS = 128, FLAG_NO_C
 
 float g_values[MAT_PARAMS];
 bool g_on = false;      // the pass runs (Strength > 0 once started)
-bool g_started = false; // the game has drawn a while: values take effect
+bool g_started = false; // the game has drawn a while, so values take effect
 
 scene::texture g_trace, g_history[2], g_length[2], g_resolved, g_output;
 

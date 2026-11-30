@@ -1,7 +1,7 @@
 // The game creates its 528 scene lighting pipelines at start. About 26 draw
 // in a frame. A worker thread makes a copy only for a variant the game draws.
 // It does so the first time the game binds it after a change. Until the copy exists
-// the game's own pipeline (or the previous copy) stays bound. A copy is bound
+// the game's own pipeline or the last copy stays bound. A copy is bound
 // right after the game binds the exact pipeline it was made from.
 //
 // Replaced copies wait RETIRE_FRAMES frames before they are destroyed.
@@ -55,7 +55,7 @@ uint64_t fnv(uint64_t hash, const void *data, size_t size)
 struct variant
 {
     uint64_t game = 0;
-    uint64_t hash = 0; // FNV-1a of the vertex and pixel code, as the debug tools name shaders
+    uint64_t hash = 0; // FNV-1a of the vertex and pixel code, the shader's name in the log
     device *dev = nullptr;
     pipeline_layout layout = {0};
     stored_desc desc;
@@ -70,6 +70,8 @@ struct variant
     bool ssr_only = false; // the AO edits can't go in: only the copy with our reflection
     const char *ssr2_missing = nullptr; // why our patch can't go in (a literal), or nullptr
     const char *ssil_missing = nullptr; // why the indirect light patch can't go in, or nullptr
+    std::atomic<bool> ssr_has_sss{false}; // the bound copy has the screen-space sun shadow edit
+    const char *sss_missing = nullptr;    // why the screen-space sun shadow can't go in, or nullptr
     // Under g_lock.
     bool dead = false;
     std::vector<uint64_t> made; // every copy not destroyed yet
@@ -97,13 +99,15 @@ std::atomic<uint64_t> g_frame{0};
 uint32_t g_ssr2 = 0; // under g_lock: the space-2 register of the SSR texture, 0 off
 bool g_ssr2_gloss = false; // under g_lock: the SSR copies also export their final gloss
 uint32_t g_ssil = 0; // under g_lock: the space-2 register of the indirect light texture, 0 off
+bool g_spec_occ = false; // under g_lock: light_values::spec_occ
+uint32_t g_sss = 0; // under g_lock: the space-2 register of the sun occlusion texture, 0 off
 
 // The worker. It holds a reference on the add-on while it runs and ends after two idle seconds.
 std::mutex g_queue_lock;
 std::condition_variable g_queue_wake;
 std::deque<std::shared_ptr<variant>> g_queue;
 // Workers: up to MAX_WORKERS build copies at once. After a change every variant on screen needs a new copy.
-// The driver takes a while for each. One worker made the change show over several seconds.
+// The driver takes a while for each. One worker alone takes several seconds to show a change.
 const int MAX_WORKERS = 4;
 int g_workers = 0;
 bool g_stop = false;
@@ -185,28 +189,37 @@ void bury(const std::shared_ptr<variant> &v)
                     g_retired.end());
 }
 
-// The copy that reads our reflection and indirect light textures too (whichever is on). Under the shared
-// work lock. A variant that takes neither keeps only its normal copy and the hook never swaps its table.
-void build_ssr(const std::shared_ptr<variant> &v, light_values values, uint32_t reg, uint32_t ssil, uint32_t gen)
+// The copy that reads our reflection, indirect light and sun occlusion textures too (whichever is on). Under the
+// shared work lock. A variant that takes none keeps only its normal copy and the hook never swaps its table.
+void build_ssr(const std::shared_ptr<variant> &v, light_values values, uint32_t reg, uint32_t ssil, uint32_t sss,
+               uint32_t gen)
 {
     if (v->ssr_failed)
         return;
     values.ssr2 = reg;
     values.ssil = ssil;
+    values.ssil_wet = ssil != 0;
+    values.sss = sss;
     {
         std::lock_guard lock(g_lock);
         values.ssr2_gloss = g_ssr2_gloss;
+        values.spec_occ = g_spec_occ;
     }
     const shader_desc *ps = pixel_of(*v);
     std::vector<uint8_t> code;
     if (!light_patch(static_cast<const uint8_t *>(ps->code), ps->code_size, values, code))
     {
         v->ssr_failed = true;
+        // Only the sun shadow is on and the variant has no sun light. Nothing to shadow, so it is not logged.
+        if (reg == 0 && ssil == 0 && v->sss_missing != nullptr && std::string(v->sss_missing) == LIGHT_SSS_NO_SUN)
+            return;
         const light_support s = light_check(static_cast<const uint8_t *>(ps->code), ps->code_size);
         std::lock_guard lock(g_lock);
-        const char *why = reg != 0 ? s.ssr2_missing : s.ssil_missing;
-        const std::string what =
-            std::string(reg != 0 ? "surface reflections (" : "indirect lighting (") + (why != nullptr ? why : "patch failed") + ")";
+        const char *why = reg != 0 ? s.ssr2_missing : ssil != 0 ? s.ssil_missing : s.sss_missing;
+        const std::string what = std::string(reg != 0    ? "surface reflections ("
+                                             : ssil != 0 ? "indirect lighting ("
+                                                         : "screen-space shadows (") +
+                                 (why != nullptr ? why : "patch failed") + ")";
         report(v->hash, ps->code_size, what.c_str(), "", false);
         return;
     }
@@ -233,6 +246,7 @@ void build_ssr(const std::shared_ptr<variant> &v, light_values values, uint32_t 
         return;
     }
     v->made.push_back(copy.handle);
+    v->ssr_has_sss = sss != 0 && v->sss_missing == nullptr;
     if (const uint64_t old = v->ssr_active.exchange(copy.handle); old != 0)
         retire(v, old);
 }
@@ -242,7 +256,7 @@ void build(const std::shared_ptr<variant> &v)
     std::shared_lock work(g_work_lock);
     light_values values;
     uint32_t gen;
-    uint32_t ssr2 = 0, ssil = 0;
+    uint32_t ssr2 = 0, ssil = 0, sss = 0;
     {
         std::lock_guard lock(g_lock);
         v->queued = false;
@@ -252,11 +266,12 @@ void build(const std::shared_ptr<variant> &v)
         gen = g_gen.load();
         ssr2 = g_ssr2;
         ssil = g_ssil;
+        sss = g_sss;
     }
     if (v->ssr_only)
         values = light_values{}; // the game's AO values: no AO copy, only ours
-    if (ssr2 != 0 || ssil != 0)
-        build_ssr(v, values, ssr2, ssil, gen);
+    if (ssr2 != 0 || ssil != 0 || sss != 0)
+        build_ssr(v, values, ssr2, ssil, sss, gen);
     {
         std::lock_guard again(g_lock);
         if (!light_changes(values))
@@ -390,8 +405,9 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
 
     const light_support s = light_check(static_cast<const uint8_t *>(ps->code), ps->code_size);
     auto v = std::make_shared<variant>();
-    // A variant the AO edits can't take still gets the copy with our reflection or indirect light.
-    const bool ssr_only = s.failed != nullptr && (s.ssr2_missing == nullptr || s.ssil_missing == nullptr);
+    // A variant the AO edits can't take still gets the copy with our reflection, indirect light or sun shadows.
+    const bool ssr_only = s.failed != nullptr &&
+                          (s.ssr2_missing == nullptr || s.ssil_missing == nullptr || s.sss_missing == nullptr);
     const bool copied = (s.failed == nullptr || ssr_only) && v->desc.copy(count, subobjects) &&
                         v->desc.pixel_shader != SIZE_MAX;
     {
@@ -420,6 +436,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
             lacks("bounce light", "bounce site not found");
         v->ssr2_missing = s.ssr2_missing;
         v->ssil_missing = s.ssil_missing;
+        v->sss_missing = s.sss_missing;
         if (ssr_only)
         {
             report(hash, ps->code_size,
@@ -491,7 +508,7 @@ void on_destroy_device(device *dev)
                                      [&](const std::shared_ptr<variant> &v) { return v->dev == dev; }),
                       g_queue.end());
     }
-    // A copy made right now on this device finishes and is destroyed before the device goes.
+    // A copy in progress on this device finishes and is destroyed before the device goes.
     std::unique_lock work(g_work_lock);
 }
 
@@ -510,7 +527,7 @@ void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
     if (v.built.load(std::memory_order_acquire) != g_gen.load(std::memory_order_acquire) && !v.queued.exchange(true))
         request(it->second);
     // Set on the D3D12 list directly. ReShade's bind_pipeline also sets the primitive topology from the
-    // pipeline's description. The game draws its lighting tiles as strips. Each quad lost a triangle.
+    // pipeline's description. The game draws its lighting tiles as strips, so each quad would lose a triangle.
     if (const uint64_t active = v.active.load(std::memory_order_acquire); active != 0)
         if (auto *native = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native()); native != nullptr)
             native->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(active));
@@ -595,7 +612,7 @@ void light_set(const float values[AO_PARAMS])
     g_values_set = true;
     g_values = v;
     g_need = light_changes(v);
-    g_need = g_need || g_ssr2 != 0 || g_ssil != 0;
+    g_need = g_need || g_ssr2 != 0 || g_ssil != 0 || g_sss != 0;
     ++g_gen;
     if (g_need)
         return;
@@ -614,13 +631,13 @@ void light_set_ssr2(uint32_t reg, bool gloss)
     g_ssr2 = reg;
     g_ssr2_gloss = gloss;
     ++g_gen;
-    g_need = light_changes(g_values) || reg != 0 || g_ssil != 0;
+    g_need = light_changes(g_values) || reg != 0 || g_ssil != 0 || g_sss != 0;
     std::shared_lock map(g_map_lock);
     for (const auto &entry : g_map)
     {
-        // Another set of edits: a copy that could not be made before may work now.
+        // Another set of edits. A copy that failed with the old set may work with this one.
         entry.second->ssr_failed = false;
-        if (reg == 0 && g_ssil == 0)
+        if (reg == 0 && g_ssil == 0 && g_sss == 0)
             if (const uint64_t old = entry.second->ssr_active.exchange(0); old != 0)
                 retire(entry.second, old);
         if (!g_need)
@@ -646,18 +663,28 @@ void light_set_ssil(uint32_t reg)
         return;
     g_ssil = reg;
     ++g_gen;
-    g_need = light_changes(g_values) || g_ssr2 != 0 || reg != 0;
+    g_need = light_changes(g_values) || g_ssr2 != 0 || reg != 0 || g_sss != 0;
     std::shared_lock map(g_map_lock);
     for (const auto &entry : g_map)
     {
         entry.second->ssr_failed = false;
-        if (reg == 0 && g_ssr2 == 0)
+        if (reg == 0 && g_ssr2 == 0 && g_sss == 0)
             if (const uint64_t old = entry.second->ssr_active.exchange(0); old != 0)
                 retire(entry.second, old);
         if (!g_need)
             if (const uint64_t old = entry.second->active.exchange(0); old != 0)
                 retire(entry.second, old);
     }
+}
+
+void light_set_spec_occ(bool on)
+{
+    std::lock_guard lock(g_lock);
+    if (g_spec_occ == on)
+        return;
+    g_spec_occ = on;
+    if (g_ssr2 != 0)
+        ++g_gen; // only the copies with our reflection carry it
 }
 
 bool light_ssr_pipelines(uint64_t pipe, uint64_t *ssr, uint64_t *fallback, uint64_t *hash, const char **missing)
@@ -674,5 +701,29 @@ bool light_ssr_pipelines(uint64_t pipe, uint64_t *ssr, uint64_t *fallback, uint6
     *fallback = active != 0 ? active : pipe;
     *hash = v.hash;
     *missing = v.ssr2_missing != nullptr ? v.ssr2_missing : v.ssr_failed ? "D3D12 rejected the copy" : nullptr;
+    // Only the sun shadow on: report its own reason. A variant without sun light has nothing to shadow.
+    if (g_sss != 0 && g_ssr2 == 0 && g_ssil == 0)
+        *missing = v.sss_missing != nullptr ? v.sss_missing : v.ssr_failed ? "D3D12 rejected the copy" : nullptr;
     return true;
+}
+
+void light_set_sss(uint32_t reg)
+{
+    std::lock_guard lock(g_lock);
+    if (g_sss == reg)
+        return;
+    g_sss = reg;
+    ++g_gen;
+    g_need = light_changes(g_values) || g_ssr2 != 0 || g_ssil != 0 || reg != 0;
+    std::shared_lock map(g_map_lock);
+    for (const auto &entry : g_map)
+    {
+        entry.second->ssr_failed = false;
+        if (reg == 0 && g_ssr2 == 0 && g_ssil == 0)
+            if (const uint64_t old = entry.second->ssr_active.exchange(0); old != 0)
+                retire(entry.second, old);
+        if (!g_need)
+            if (const uint64_t old = entry.second->active.exchange(0); old != 0)
+                retire(entry.second, old);
+    }
 }

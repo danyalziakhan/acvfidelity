@@ -1,5 +1,5 @@
-// The instruction is the same in every build since 1.7.0, including the Steam
-// build after the New Game+ update:
+// The LOD factor's instruction is the same in every game build from 1.7.0 on, including the
+// Steam build with New Game+:
 //
 //   C7 87 00 75 00 00 | 00 00 80 3F    mov dword ptr [rdi+0x7500], 1.0f
 //   F3 0F 11 87 D4 74 00 00            movss [rdi+0x74D4], xmm0

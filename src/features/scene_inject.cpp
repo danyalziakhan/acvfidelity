@@ -13,6 +13,7 @@
 #include "light.h"
 #include "light_patch.h"
 #include "log.h"
+#include "ssr.h"
 
 #include "CSCapture.h"
 #include "CSCaptureDown.h"
@@ -21,9 +22,18 @@
 #include "CSPyramidDown.h"
 #include "CSSetup.h"
 #include "CSTemporal.h"
+#include "CSWaterHiZ0.h"
+#include "CSWaterHiZDown.h"
+#include "CSEnvFill.h"
+#include "CSEnvGather.h"
+#include "CSMVCapture.h"
+#include "CSMVDecide.h"
+#include "CSMVFill.h"
+#include "CSRayInfo.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -40,18 +50,16 @@ namespace scene
 {
 namespace
 {
-// Our own shader-visible heap. The game's is at the device's limit (1000000) and the game writes all of it as a
-// ring, so nothing can be added or borrowed there. Our passes and the scene-lighting draws that read our textures
-// use this heap: the descriptors of every table such a draw uses are copied into it. It is used in SLICES frame
-// slices, round robin. The GPU is never more than a few frames behind, so a slice is free again when its turn comes.
+// Our shader-visible heap, used in SLICES frame slices round robin. The GPU is never more than a few frames behind,
+// so a slice is free again when its turn comes.
 const uint32_t OUR_SIZE = 32768, SLICES = 4, SLICE = OUR_SIZE / SLICES;
 const uint32_t FLAG_FIRST = 1, FLAG_EXPOSURE = 2, FLAG_CAPTURE = 4, FLAG_MOTION = 32, FLAG_GLOSS = 512;
-// The game's AO history pass reads its motion vectors at space-4 t4 (see decode_motion in shaders/common.hlsli).
+// The game's AO history pass reads its motion vectors at space-4 t4. See decode_motion in shaders/common.hlsli.
 const uint64_t AO_HISTORY_PASS = 0xC9582762947B8EC4ull;
 const float CUT_METERS = 5.0f;
 
 std::atomic<bool> g_on{false};
-std::atomic<bool> g_broken{false}; // turned off for good this session (logged)
+std::atomic<bool> g_broken{false}; // off for the rest of the session, logged
 device *g_device = nullptr;
 ID3D12Device *g_native = nullptr;
 
@@ -123,6 +131,14 @@ struct param_rec
 };
 std::shared_mutex g_layouts_lock;
 std::unordered_map<uint64_t, std::vector<param_rec>> g_layouts;
+// Static samplers of each root signature, under g_layouts_lock. The water trace's point sampler S1 (s0 space 99) must
+// clamp for the pyramid skip's texel boxes.
+struct static_sampler
+{
+    uint32_t reg, space;
+    texture_address_mode u, v;
+};
+std::unordered_map<uint64_t, std::vector<static_sampler>> g_static_samplers;
 
 void add_ranges(param_rec &p, uint32_t count, const descriptor_range *ranges, size_t stride)
 {
@@ -135,6 +151,29 @@ void add_ranges(param_rec &p, uint32_t count, const descriptor_range *ranges, si
 
 void on_init_layout(device *, uint32_t count, const pipeline_layout_param *params, pipeline_layout layout)
 {
+    std::vector<static_sampler> samplers;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const pipeline_layout_param &p = params[i];
+        if (p.type != pipeline_layout_param_type::descriptor_table_with_flags &&
+            p.type != pipeline_layout_param_type::push_descriptors_with_ranges_and_flags)
+            continue;
+        for (uint32_t k = 0; k < p.descriptor_table_with_flags.count && p.descriptor_table_with_flags.ranges != nullptr;
+             ++k)
+        {
+            const descriptor_range_with_flags &r = p.descriptor_table_with_flags.ranges[k];
+            if (r.static_samplers == nullptr || r.count == UINT32_MAX)
+                continue;
+            for (uint32_t j = 0; j < r.count; ++j)
+                samplers.push_back({r.dx_register_index + j, r.dx_register_space, r.static_samplers[j].address_u,
+                                    r.static_samplers[j].address_v});
+        }
+    }
+    if (!samplers.empty())
+    {
+        std::unique_lock lock(g_layouts_lock);
+        g_static_samplers[layout.handle] = std::move(samplers);
+    }
     std::vector<param_rec> recs(count);
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -199,9 +238,12 @@ struct lighting_layout
     const char *why = nullptr;
     where inputs[INPUT_COUNT];
     where cb2;            // b0 space 1
+    where cb4;            // b0 space 3: sun direction and color, for screen-space shadows
     long space2 = -1;     // the table with our two registers
     uint32_t slot14 = 0, slot15 = 0;
-    long slot_gloss = -1; // its u0 (our gloss UAV), -1 when the table has no u0
+    long slot12 = -1;     // t12, specular occlusion, output slot 2. -1 when the table does not reach it.
+    long slot_sss = -1;   // t4, sun occlusion, output slot 3. Same rule.
+    long slot_gloss = -1; // its u0, our gloss UAV. -1 when the table has no u0.
     std::vector<table_param> tables;
     uint32_t copy_size = 0; // CBV/SRV/UAV slots of all tables together
 };
@@ -247,6 +289,7 @@ lighting_layout analyse(uint64_t layout)
     const uint32_t regs[INPUT_MOTION] = {10, 7, 8, 6, 0};
     for (uint32_t i = 0; i < INPUT_MOTION; ++i)
         l.inputs[i] = find_srv(params, 1, regs[i]);
+    l.inputs[INPUT_AO] = find_srv(params, 2, 3);
     for (size_t i = 0; i < params.size() && l.cb2.param < 0; ++i)
     {
         const param_rec &p = params[i];
@@ -259,12 +302,30 @@ lighting_layout analyse(uint64_t layout)
                 break;
             }
     }
+    for (size_t i = 0; i < params.size() && l.cb4.param < 0; ++i)
+    {
+        const param_rec &p = params[i];
+        if (!p.table && p.type == descriptor_type::constant_buffer && p.reg == 0 && p.space == 3)
+            l.cb4.param = long(i);
+        for (const range_rec &r : p.ranges)
+            if (p.table && r.type == descriptor_type::constant_buffer && r.space == 3 && r.reg == 0)
+            {
+                l.cb4 = {long(i), r.offset, true};
+                break;
+            }
+    }
     const where a = find_srv(params, 2, LIGHT_SSR2_REGISTER), b = find_srv(params, 2, LIGHT_SSIL_REGISTER);
     if (a.table && b.table && a.param == b.param)
     {
         l.space2 = a.param;
         l.slot14 = a.offset;
         l.slot15 = b.offset;
+        const where so = find_srv(params, 2, LIGHT_SPEC_OCC_REGISTER);
+        if (so.table && so.param == a.param)
+            l.slot12 = long(so.offset);
+        const where sun = find_srv(params, 2, LIGHT_SSS_REGISTER);
+        if (sun.table && sun.param == a.param)
+            l.slot_sss = long(sun.offset);
         for (const range_rec &r : params[size_t(a.param)].ranges)
             if (r.type == descriptor_type::unordered_access_view && r.space == 2 && r.reg <= LIGHT_SSR2_GLOSS_UAV &&
                 (r.count == UINT32_MAX || LIGHT_SSR2_GLOSS_UAV - r.reg < r.count))
@@ -327,7 +388,7 @@ struct __declspec(uuid("8e0f3c52-17a4-4d6b-9b2e-5c1d7a90e3f4")) list_state
     const char *missing = nullptr;                // why it has no SSR copy for good
     uint64_t current = 0;                         // the pipeline state really set on the list
     bool ssr_bound = false;
-    bool ours_bound = false;   // our heap is set on the list (the game's tables are invalid until put back)
+    bool ours_bound = false;   // our heap is set on the list. The game's tables are invalid until put back.
     ID3D12DescriptorHeap *game_heaps[2] = {};    // the game's CBV/SRV/UAV heap and sampler heap
     uint32_t game_heap_count = 0;
     bool lit = false;          // scene-lighting draws were recorded since the last capture
@@ -338,6 +399,10 @@ struct __declspec(uuid("8e0f3c52-17a4-4d6b-9b2e-5c1d7a90e3f4")) list_state
         uint32_t state;
     };
     std::vector<seen> states; // barriers recorded on this list, last state per resource
+    uint64_t wpyr = 0, wpyr_plain = 0; // the bound water trace's pyramid copy and plain copy (route on), 0 none
+    bool wpyr_bound = false;           // the pyramid copy is set on the list
+    uint64_t wenv_resolve = 0;         // the bound water resolve's pipeline (environment fallback on), 0 none
+    uint32_t route_gen = 0;            // g_route_gen at the bind that set wpyr and wenv_resolve
 
     void set_state(uint64_t res, uint32_t state)
     {
@@ -387,24 +452,24 @@ std::mutex g_pipelines_lock;
 std::unordered_map<const void *, ID3D12PipelineState *> g_pipelines;
 ID3D12Resource *g_camera = nullptr; // 32 float4
 std::vector<pass_fn> g_passes;
-texture *g_outputs[2] = {};
+texture *g_outputs[4] = {}; // t14, t15, t12, t4
 
 texture g_depth[2], g_normals, g_pyramid, g_capture, g_motion;
-// The lighting's own final gloss and a 1 where a patched variant drew (x, y of RGBA16F), written by the lighting into g_gloss[run & 1] while the previous frame's is read: the exact roughness and
-// reflects mask for our passes.
+// The lighting's final gloss in x and a 1 in y where a patched variant drew. The lighting writes g_gloss[run & 1]
+// while our passes read the previous frame's as their roughness and reflects mask.
 texture g_gloss[2];
 texture *g_gloss_now = nullptr;          // the one the lighting writes this frame
 std::atomic<int> g_gloss_state{0};       // 0 not decided, 1 the lighting exports it, -1 no u0 in its table
 // The game's motion vector target as last seen at its AO history pass, and when (present count).
 std::atomic<uint64_t> g_motion_res{0};
 std::atomic<uint64_t> g_motion_seen{0};
-bool g_captured = false;   // the capture holds a frame (not since its last resize)
+bool g_captured = false;   // the capture holds a frame since its last resize
 bool g_first = true;       // the next run has no history
 uint64_t g_runs = 0;
 std::atomic<uint64_t> g_ran_on{UINT64_MAX};   // present count of the last run
 std::atomic<uint64_t> g_tried_on{UINT64_MAX}; // and of the last try
 
-// This frame's game inputs (written by the run, read by its passes; same thread).
+// This frame's game inputs. Written by the run and read by its passes on the same thread.
 struct game_input
 {
     bool copy = false;                        // copy the game's descriptor from `source`
@@ -415,6 +480,7 @@ struct game_input
 };
 game_input g_inputs[INPUT_COUNT];
 D3D12_GPU_VIRTUAL_ADDRESS g_cb2 = 0;
+D3D12_GPU_VIRTUAL_ADDRESS g_cb4 = 0; // the lighting's b0 space 3 (the sun) at this frame's run, 0 when not found
 std::vector<texture *> g_touched;             // our textures out of their canonical state in this batch
 
 D3D12_RESOURCE_STATES canonical(const texture &t)
@@ -450,8 +516,8 @@ void end_batch(ID3D12GraphicsCommandList *list)
         list->ResourceBarrier(UINT(b.size()), b.data());
 }
 
-// The game's compute root state and the pipeline the list had, back after our passes. Tables are set only when the
-// game's heap is on the list (otherwise put_game_heaps sets them).
+// Puts back the game's compute root state and pipeline after our passes. Tables are set only when the game's heap
+// is on the list. Otherwise put_game_heaps sets them.
 void restore(command_list *cmd, ID3D12GraphicsCommandList *list, uint64_t pipeline, bool tables)
 {
     if (pipeline != 0)
@@ -506,7 +572,7 @@ void use_our_heap(ID3D12GraphicsCommandList *list, list_state &ls)
     ++g_lists_on_ours;
 }
 
-// The game's heaps back, and every table the game had set (graphics and compute), as the game set them.
+// Puts back the game's heaps and every graphics and compute table the game had set.
 void put_game_heaps(command_list *cmd, list_state &ls)
 {
     if (!ls.ours_bound)
@@ -569,6 +635,15 @@ void null_srv(D3D12_CPU_DESCRIPTOR_HANDLE at)
 void texture_srv(const texture &t, int mip, D3D12_CPU_DESCRIPTOR_HANDLE at)
 {
     D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+    if (t.buffer)
+    {
+        d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.NumElements = t.width;
+        d.Buffer.StructureByteStride = 16;
+        g_native->CreateShaderResourceView(t.res, &d, at);
+        return;
+    }
     d.Format = t.format;
     d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -597,7 +672,7 @@ bool make_texture(texture &t, DXGI_FORMAT format, uint32_t width, uint32_t heigh
         return false;
     if (t.res != nullptr)
     {
-        // Lists recorded earlier may still use it. Kept until the device goes rather than tracked per frame.
+        // Lists recorded earlier may still use it, so it is kept until the device goes.
         static std::vector<ID3D12Resource *> old;
         old.push_back(t.res);
         t.res = nullptr;
@@ -657,18 +732,28 @@ void add_pass(pass_fn fn)
 
 void set_output(uint32_t slot, texture *t)
 {
-    if (slot < 2)
+    if (slot < 4)
         g_outputs[slot] = t;
 }
 
-void dispatch(const frame &f, ID3D12PipelineState *pso, std::initializer_list<view> srvs,
+bool has_light_constants()
+{
+    return g_cb4 != 0;
+}
+
+bool has_input(input i)
+{
+    return i < INPUT_COUNT && (g_inputs[i].copy || g_inputs[i].create);
+}
+
+bool dispatch(const frame &f, ID3D12PipelineState *pso, std::initializer_list<view> srvs,
               std::initializer_list<view> uavs, const uint32_t constants[16], uint32_t groups_x, uint32_t groups_y)
 {
     if (pso == nullptr || g_broken)
-        return;
+        return false;
     span tables;
     if (!allocate(16, tables))
-        return;
+        return false;
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
     auto touch = [&](texture &t, D3D12_RESOURCE_STATES want) {
         if (t.state == want && want == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
@@ -745,7 +830,7 @@ void dispatch(const frame &f, ID3D12PipelineState *pso, std::initializer_list<vi
             g_native->CreateShaderResourceView(g_inputs[v.in].res, &g_inputs[v.in].desc, at);
         else if (v.kind == view::game && v.in == INPUT_EXPOSURE)
         {
-            // No exposure buffer: any structured view keeps the slot valid (the flag tells the shader).
+            // No exposure buffer. Any structured view keeps the slot valid and the flag tells the shader.
             D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
             d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -777,7 +862,9 @@ void dispatch(const frame &f, ID3D12PipelineState *pso, std::initializer_list<vi
     list->SetComputeRootConstantBufferView(1, g_cb2 != 0 ? g_cb2 : g_camera->GetGPUVirtualAddress());
     list->SetComputeRootDescriptorTable(2, tables.gpu);
     list->SetComputeRootDescriptorTable(3, tables.gpu_at(8));
+    list->SetComputeRootConstantBufferView(4, g_cb4 != 0 ? g_cb4 : g_camera->GetGPUVirtualAddress());
     list->Dispatch(std::max(groups_x, 1u), std::max(groups_y, 1u), 1);
+    return true;
 }
 
 void temporal(const frame &f, const shared_set &s, texture &signal, texture &history_before, texture &history_now,
@@ -819,9 +906,9 @@ D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu(uint64_t heap, uint32_t offset, bool &shade
             SIZE_T(offset) * g_native->GetDescriptorHandleIncrementSize(d.Type)};
 }
 
-// The copy source of a game descriptor in a table slot. First where the game created it (a CPU-only heap, a valid
-// copy source), if that slot still holds it. Else the slot of the game's shader-visible heap itself: the exact
-// descriptor the GPU reads. D3D12 asks for CPU-only sources, but desktop drivers copy from either.
+// The copy source of a game descriptor in a table slot. First the CPU-only slot where the game created it, if it
+// still holds it. Else the slot in the game's shader-visible heap, which is what the GPU reads. D3D12 asks for
+// CPU-only sources but desktop drivers copy from either.
 D3D12_CPU_DESCRIPTOR_HANDLE game_slot(descriptor_heap heap, uint32_t offset)
 {
     const descriptor_tracker *tracker = descriptor_tracker::of(g_device);
@@ -905,20 +992,20 @@ bool make_objects()
     return true;
 }
 
-// Game resources our compute passes read: made readable from compute if this list's barriers say they are not.
+// Makes the game resources our passes read readable from compute when this list's barriers say they are not.
 struct readable_input
 {
     ID3D12Resource *res;
     uint32_t before;
 };
 
-// The shared passes and every registered pass, once a frame, at a scene-lighting draw. False: nothing ran.
+// Runs the shared passes and every registered pass once a frame at a scene-lighting draw. False when nothing ran.
 bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root, const lighting_layout &l)
 {
     auto *list = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
     if (list == nullptr || !make_objects())
         return false;
-    // The view constants and the tables, as the lighting has them for this draw.
+    // The view constants and tables as the lighting has them for this draw.
     if (uint32_t(l.cb2.param) >= root.param_count)
     {
         log_once("the lighting's view constants are not bound yet at its draw");
@@ -941,6 +1028,23 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
     {
         log_once("the lighting's view constants could not be read");
         return false;
+    }
+    // The sun's constants. Only the screen-space shadows read them, so a miss is not an error.
+    g_cb4 = 0;
+    if (l.cb4.param >= 0 && uint32_t(l.cb4.param) < root.param_count)
+    {
+        const scene_state::root_value &c4 = root.params[l.cb4.param];
+        if (!l.cb4.table && c4.kind == scene_state::root_kind::buffer && c4.buffer.buffer.handle != 0)
+            g_cb4 = reinterpret_cast<ID3D12Resource *>(c4.buffer.buffer.handle)->GetGPUVirtualAddress() + c4.buffer.offset;
+        else if (l.cb4.table && c4.kind == scene_state::root_kind::table)
+        {
+            descriptor_heap heap = {0};
+            uint32_t base = 0;
+            g_device->get_descriptor_heap_offset({c4.table}, 0, 0, &heap, &base);
+            const buffer_range r = descriptor_tracker::of(g_device)->buffer(heap, base + l.cb4.offset);
+            if (r.buffer.handle != 0)
+                g_cb4 = reinterpret_cast<ID3D12Resource *>(r.buffer.handle)->GetGPUVirtualAddress() + r.offset;
+        }
     }
 
     std::vector<readable_input> inputs;
@@ -1003,7 +1107,7 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
         log_once("the depth buffer's size is not known");
         return false;
     }
-    // The patched lighting reads our texture with its albedo read's uv: both must have one size.
+    // The patched lighting reads our texture with its albedo uv, so both must have one size.
     if (albedo_w != width || albedo_h != height)
     {
         char text[160];
@@ -1011,8 +1115,8 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
                  "read at shifted pixels", albedo_w, albedo_h, width, height);
         log_once(text);
     }
-    // The game's motion vectors, when its AO history pass ran this frame or the last one with a target of the
-    // G-buffer's size and a format we read.
+    // The game's motion vectors, when its AO history pass ran this frame or the last with a target of G-buffer
+    // size and a format we read.
     g_inputs[INPUT_MOTION] = {};
     if (ID3D12Resource *m = reinterpret_cast<ID3D12Resource *>(g_motion_res.load());
         m != nullptr && g_present.load() - g_motion_seen.load() <= 1)
@@ -1041,6 +1145,38 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
     }
     else
         log_once("the game's motion vectors were not seen this frame (AO history pass). Camera motion only", false);
+    // The game's sun shadow mask the lighting reads (s2 t3). The shadows skip the pixels where it is 0. Used only at
+    // the G-buffer's size. Without it the shadows run on every pixel.
+    g_inputs[INPUT_AO] = {};
+    if (const where &w = l.inputs[INPUT_AO]; w.table && w.param >= 0 && uint32_t(w.param) < root.param_count &&
+                                             root.params[w.param].kind == scene_state::root_kind::table)
+    {
+        descriptor_heap heap = {0};
+        uint32_t base = 0;
+        g_device->get_descriptor_heap_offset({root.params[w.param].table}, 0, 0, &heap, &base);
+        ID3D12Resource *res = resource_of_slot(heap, base + w.offset);
+        const D3D12_RESOURCE_DESC d = res != nullptr ? res->GetDesc() : D3D12_RESOURCE_DESC{};
+        if (res != nullptr && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == width && d.Height == height)
+        {
+            // In a write state it is left out. The run must not fail for it.
+            uint32_t state = 0;
+            const bool known = ls.state_of(reinterpret_cast<uint64_t>(res), state);
+            if (known && (state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_RENDER_TARGET |
+                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0)
+                log_once("the lighting's shadow mask (s2 t3) is in a write state at the lighting. Shadows run on every "
+                         "pixel", false);
+            else
+            {
+                g_inputs[INPUT_AO].copy = true;
+                g_inputs[INPUT_AO].source = game_slot(heap, base + w.offset);
+                if (known)
+                    inputs.push_back({res, state});
+            }
+        }
+        else
+            log_once("the lighting's shadow mask (s2 t3) is not a texture of the G-buffer's size. Shadows run on every "
+                     "pixel", false);
+    }
 
     // Shared textures.
     bool fresh = false;
@@ -1175,7 +1311,7 @@ void capture(command_list *cmd, list_state &ls)
         const D3D12_RESOURCE_BARRIER b = transition(target, s, readable_state);
         list->ResourceBarrier(1, &b);
     }
-    // The target as an input of the capture pass (in the depth input's place for this batch).
+    // The target goes in the depth input's place for this batch.
     game_input lit;
     lit.create = true;
     lit.res = target;
@@ -1192,8 +1328,8 @@ void capture(command_list *cmd, list_state &ls)
     f.width = w;
     f.height = h;
     uint32_t c[16] = {w, h};
-    // CSCapture writes ColourTarget, u1 (scene.hlsl: u0 is the mip source of CSCaptureDown). Bound at u0 the capture
-    // was never written and stayed all zero (measured live: 0 texels > 0).
+    // CSCapture writes ColourTarget at u1. In scene.hlsl u0 is the mip source of CSCaptureDown. Bound at u0 the
+    // capture stays all zero.
     dispatch(f, pipeline(CSCapture, sizeof(CSCapture)), {view::from(INPUT_DEPTH)}, {view(), view::of(g_capture, 0)}, c,
              (w + 7) / 8, (h + 7) / 8);
     uint32_t mw = w, mh = h;
@@ -1218,8 +1354,8 @@ void capture(command_list *cmd, list_state &ls)
     g_captured = !g_broken;
 }
 
-// This frame's copies of the lighting's tables in our heap, by game table and parameter. Many lighting draws of a
-// frame use the same tables.
+// This frame's copies of the lighting's tables in our heap, by game table and parameter. Many lighting draws in a
+// frame share tables.
 struct table_copy
 {
     uint64_t game;
@@ -1229,8 +1365,8 @@ struct table_copy
 std::vector<table_copy> g_copies;
 uint64_t g_copies_frame = UINT64_MAX;
 
-// Every CBV/SRV/UAV table of the lighting draw copied to our heap (our two textures at t14 and t15 in the space-2
-// one), our heap set, every table parameter set to our copy (sampler tables as the game had them).
+// Copies every CBV/SRV/UAV table of the lighting draw to our heap, with our textures at t14 and t15 of space 2.
+// Then sets our heap and points every table parameter at our copy. Sampler tables stay as the game had them.
 bool use_our_tables(command_list *cmd, list_state &ls, const scene_state::root_state &root, const lighting_layout &l)
 {
     const uint64_t now = g_present.load();
@@ -1276,9 +1412,10 @@ bool use_our_tables(command_list *cmd, list_state &ls, const scene_state::root_s
                 d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 g_native->CreateUnorderedAccessView(g_gloss_now->res, nullptr, &d, at);
             }
-            else if (long(t.param) == l.space2 && (slot == l.slot14 || slot == l.slot15))
+            else if (long(t.param) == l.space2 &&
+                     (slot == l.slot14 || slot == l.slot15 || long(slot) == l.slot12 || long(slot) == l.slot_sss))
             {
-                const texture *tex = g_outputs[slot == l.slot14 ? 0 : 1];
+                const texture *tex = g_outputs[slot == l.slot14 ? 0 : slot == l.slot15 ? 1 : long(slot) == l.slot12 ? 2 : 3];
                 if (tex != nullptr && tex->res != nullptr)
                     texture_srv(*tex, -1, at);
                 else
@@ -1298,8 +1435,8 @@ bool use_our_tables(command_list *cmd, list_state &ls, const scene_state::root_s
     return true;
 }
 
-// The game's CBV/SRV/UAV and sampler heaps, as the tables bound on this list (graphics and compute) show them.
-// No sampler table bound anywhere on the list: the game is taken to use static samplers only (logged once).
+// The game's CBV/SRV/UAV and sampler heaps, as the graphics and compute tables bound on this list show them.
+// With no sampler table bound anywhere on the list the game is taken to use static samplers only. Logged once.
 void learn_game_heaps(command_list *cmd, list_state &ls)
 {
     ID3D12DescriptorHeap *found[2] = {};
@@ -1362,11 +1499,30 @@ void unbind_ours(command_list *cmd, list_state &ls)
         ->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(ls.fallback));
 }
 
-void on_bind_pipeline(command_list *cmd, pipeline_stage, reshade::api::pipeline pipe)
+std::atomic<bool> g_wpyr_on{false}, g_wenv_on{false};
+std::atomic<uint32_t> g_route_gen{0}; // counts route switches. A list's wpyr from an older count is stale.
+
+void on_bind_pipeline(command_list *cmd, pipeline_stage stages, reshade::api::pipeline pipe)
 {
-    if (!g_on.load(std::memory_order_relaxed))
+    // The count before the switch: a switch in between leaves a stale count, never a stale value marked current.
+    const uint32_t route_gen = g_route_gen.load();
+    const bool wpyr = g_wpyr_on.load(), wenv = g_wenv_on.load(), on = g_on.load(std::memory_order_relaxed);
+    if (!on && !wpyr && !wenv)
         return;
     list_state &ls = state_of(cmd);
+    if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::pixel_shader)) != 0)
+    {
+        ls.wpyr = wpyr ? ssr_trace_pyramid(pipe.handle, &ls.wpyr_plain) : 0;
+        if (ls.wpyr == 0)
+            ls.wpyr_plain = 0;
+        else if (ls.wpyr_plain == 0)
+            ls.wpyr_plain = pipe.handle; // the game's own was set
+        ls.wpyr_bound = false;
+        ls.wenv_resolve = wenv && wpyr ? ssr_resolve_bound(pipe.handle) : 0;
+        ls.route_gen = route_gen;
+    }
+    if (!on)
+        return;
     ls.current = pipe.handle;
     ls.ssr_bound = false;
     uint64_t ssr = 0, fallback = 0, hash = 0;
@@ -1412,7 +1568,7 @@ void lighting_draw(command_list *cmd, list_state &ls)
     }
     if (!ls.ours_bound)
         learn_game_heaps(cmd, ls);
-    // The gloss export needs u0 in the space-2 table (the patched copies declare it).
+    // The gloss export needs u0 in the space-2 table. The patched copies declare it.
     if (g_gloss_state.load() == 0)
     {
         if (l.slot_gloss >= 0)
@@ -1464,7 +1620,966 @@ void lighting_draw(command_list *cmd, list_state &ls)
     unbind_ours(cmd, ls);
 }
 
-// Before any other GPU work on a list that has our heap: the game's heaps and tables back.
+// ---------------------------------------------------------------- the water trace's pyramid, under g_record_lock
+
+const uint32_t WRITE_STATES = D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_RENDER_TARGET |
+                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST |
+                              D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_RESOLVE_DEST;
+
+// The resource and the game's view format at an SRV register of the bound graphics root signature.
+bool game_srv(const scene_state::root_state &root, const std::vector<param_rec> &params, uint32_t space, uint32_t reg,
+              ID3D12Resource *&res, DXGI_FORMAT &format)
+{
+    const where w = find_srv(params, space, reg);
+    if (!w.table || w.param < 0 || uint32_t(w.param) >= root.param_count ||
+        root.params[w.param].kind != scene_state::root_kind::table)
+        return false;
+    descriptor_heap heap = {0};
+    uint32_t base = 0;
+    g_device->get_descriptor_heap_offset({root.params[w.param].table}, 0, 0, &heap, &base);
+    const descriptor_tracker *tracker = descriptor_tracker::of(g_device);
+    const resource_view v = tracker != nullptr ? tracker->view(heap, base + w.offset) : resource_view{0};
+    if (v.handle == 0)
+        return false;
+    res = reinterpret_cast<ID3D12Resource *>(g_device->get_resource_from_view(v).handle);
+    format = DXGI_FORMAT(g_device->get_resource_view_desc(v).format);
+    return res != nullptr;
+}
+
+// R16G16_FLOAT, every mip, T4's size. Mip 0 holds (s, s or -inf), mip k the (min, max) of the hittable depths under
+// each cell (shaders/wpyr.hlsl).
+texture g_wpyr;
+
+// The view tables of a water trace's root signature and where T4 is in them. Cached per layout.
+struct wpyr_layout
+{
+    const char *why = nullptr;
+    where t4;
+    std::vector<table_param> tables;
+};
+std::unordered_map<uint64_t, wpyr_layout> g_wpyr_layouts;
+
+wpyr_layout wpyr_analyse(uint64_t layout)
+{
+    const auto it = g_wpyr_layouts.find(layout);
+    if (it != g_wpyr_layouts.end())
+        return it->second;
+    wpyr_layout l;
+    std::vector<param_rec> params;
+    {
+        std::shared_lock lock(g_layouts_lock);
+        const auto p = g_layouts.find(layout);
+        if (p != g_layouts.end())
+            params = p->second;
+    }
+    l.t4 = find_srv(params, 4, 3);
+    bool unbounded = false, mixed = false;
+    uint32_t size = 0;
+    for (size_t i = 0; i < params.size(); ++i)
+    {
+        const param_rec &p = params[i];
+        if (!p.table)
+            continue;
+        table_param tp;
+        tp.param = uint32_t(i);
+        int samplers = 0;
+        for (const range_rec &r : p.ranges)
+        {
+            if (r.count == UINT32_MAX)
+                unbounded = true;
+            else
+                tp.size = std::max(tp.size, r.offset + r.count);
+            samplers += r.type == descriptor_type::sampler;
+        }
+        tp.sampler = samplers != 0;
+        mixed |= samplers != 0 && size_t(samplers) != p.ranges.size();
+        if (!tp.sampler)
+            size += tp.size;
+        l.tables.push_back(tp);
+    }
+    if (params.empty())
+        l.why = "the trace's root signature was not seen";
+    else if (!l.t4.table)
+        l.why = "the trace's T4 (s4 t3) is not in a descriptor table";
+    else if (unbounded || mixed)
+        l.why = "a table of the trace is unbounded or mixes samplers with views";
+    else if (size > 2048)
+        l.why = "the trace's tables are too large to copy";
+    g_wpyr_layouts[layout] = l;
+    return l;
+}
+
+// False when the trace's point sampler S1 (s0 space 99) is a static sampler that does not clamp. The skip's texel
+// boxes assume clamp. A sampler that is not static is taken to clamp.
+bool wpyr_sampler_ok(uint64_t layout)
+{
+    std::shared_lock lock(g_layouts_lock);
+    const auto it = g_static_samplers.find(layout);
+    if (it != g_static_samplers.end())
+        for (const static_sampler &s : it->second)
+            if (s.reg == 0 && s.space == 99)
+                return s.u == texture_address_mode::clamp && s.v == texture_address_mode::clamp;
+    return true;
+}
+
+// Builds the pyramid and binds it with the pyramid copy. nullptr when done, else why not. Nothing of ours is then left
+// on the list but what put_game_heaps undoes.
+const char *wpyr_bind(command_list *cmd, list_state &ls)
+{
+    auto *list = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
+    if (list == nullptr || g_native == nullptr || g_device == nullptr || g_broken)
+        return "the scene hook is off after an error";
+    if (!make_objects())
+        return "our heap, root signature or camera block could not be made";
+    const scene_state::root_state *root = scene_state::root_of(cmd, false);
+    if (root == nullptr || root->layout == 0)
+        return "the trace's root signature is not set at its draw";
+    const wpyr_layout l = wpyr_analyse(root->layout);
+    if (l.why != nullptr)
+        return l.why;
+    if (!wpyr_sampler_ok(root->layout))
+        return "the trace's point sampler S1 does not clamp";
+    std::vector<param_rec> params;
+    {
+        std::shared_lock lock(g_layouts_lock);
+        const auto it = g_layouts.find(root->layout);
+        if (it != g_layouts.end())
+            params = it->second;
+    }
+    ID3D12Resource *t4 = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    if (!game_srv(*root, params, 4, 3, t4, format))
+        return "the trace's T4 view was not found";
+    const D3D12_RESOURCE_DESC d = t4->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1 ||
+        format != DXGI_FORMAT_R16_FLOAT)
+        return "the trace's T4 is not a plain R16_FLOAT 2D texture";
+    uint32_t state = 0;
+    if (!ls.state_of(reinterpret_cast<uint64_t>(t4), state))
+        return "the state of the trace's T4 is not known on its list";
+    if ((state & WRITE_STATES) != 0)
+        return "the trace's T4 is in a write state at the trace";
+    for (const table_param &t : l.tables)
+        if (t.param >= root->param_count || root->params[t.param].kind != scene_state::root_kind::table)
+            return "a table of the trace is not set at its draw";
+    const uint32_t w = uint32_t(d.Width), h = d.Height, mips = mip_count(w, h);
+    make_texture(g_wpyr, DXGI_FORMAT_R16G16_FLOAT, w, h, mips, true);
+    if (g_broken || g_wpyr.res == nullptr)
+        return "our pyramid texture could not be made";
+
+    // Our heap with the game's sampler heap. T4 readable from compute for the build.
+    if (!ls.ours_bound)
+        learn_game_heaps(cmd, ls);
+    if (ls.game_heap_count == 0 || ls.game_heaps[0]->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        return "the game's view heap is not known at the trace";
+    // The trace's tables in our heap, T4's slot with the pyramid (every mip). Made before anything is recorded.
+    std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> handles(l.tables.size());
+    for (size_t k = 0; k < l.tables.size(); ++k)
+    {
+        const table_param &t = l.tables[k];
+        const uint64_t game = root->params[t.param].table;
+        handles[k] = {game};
+        if (t.sampler)
+            continue;
+        span copy;
+        if (!allocate(t.size, copy))
+            return "our heap's slice for this frame is full";
+        descriptor_heap heap = {0};
+        uint32_t base = 0;
+        g_device->get_descriptor_heap_offset({game}, 0, 0, &heap, &base);
+        for (uint32_t slot = 0; slot < t.size; ++slot)
+            if (long(t.param) == l.t4.param && slot == l.t4.offset)
+                texture_srv(g_wpyr, -1, copy.cpu_at(slot));
+            else
+                g_native->CopyDescriptorsSimple(1, copy.cpu_at(slot), game_slot(heap, base + slot),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        handles[k] = copy.gpu;
+    }
+    const auto s = D3D12_RESOURCE_STATES(state);
+    const bool move = (state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    if (move)
+    {
+        const D3D12_RESOURCE_BARRIER b = transition(t4, s, s | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+    }
+    game_input in;
+    in.create = true;
+    in.res = t4;
+    in.desc.Format = DXGI_FORMAT_R16_FLOAT;
+    in.desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    in.desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    in.desc.Texture2D.MipLevels = 1;
+    const game_input saved = g_inputs[INPUT_DEPTH];
+    g_inputs[INPUT_DEPTH] = in;
+    use_our_heap(list, ls);
+    frame f;
+    f.list = list;
+    f.width = w;
+    f.height = h;
+    const uint32_t c0[16] = {w, h};
+    bool built = dispatch(f, pipeline(CSWaterHiZ0, sizeof(CSWaterHiZ0)), {view::from(INPUT_DEPTH)},
+                          {view(), view::of(g_wpyr, 0)}, c0, (w + 7) / 8, (h + 7) / 8);
+    uint32_t mw = w, mh = h;
+    for (uint32_t m = 1; m < mips && built; ++m)
+    {
+        const uint32_t nw = std::max(mw / 2, 1u), nh = std::max(mh / 2, 1u);
+        const uint32_t c[16] = {mw, mh, nw, nh, 0, 0, 0, 0, 0, 0, m == 1 ? 1u : 0u};
+        built = dispatch(f, pipeline(CSWaterHiZDown, sizeof(CSWaterHiZDown)), {},
+                         {view::of(g_wpyr, int(m - 1)), view::of(g_wpyr, int(m))}, c, (nw + 7) / 8, (nh + 7) / 8);
+        mw = nw;
+        mh = nh;
+    }
+    end_batch(list);
+    g_inputs[INPUT_DEPTH] = saved;
+    if (move)
+    {
+        const D3D12_RESOURCE_BARRIER b = transition(t4, s | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s);
+        list->ResourceBarrier(1, &b);
+    }
+    // A pyramid not built in full this frame: the plain copy and the game's compute state back. The game's tables come
+    // back with its heaps (wpyr_draw).
+    if (!built || g_broken)
+    {
+        restore(cmd, list, ls.wpyr_plain, false);
+        ls.wpyr_bound = false;
+        return "the pyramid could not be built this frame (our heap's slice is full or a pass failed)";
+    }
+    // The game's compute state back (its tables come back with its heaps after the draw), the pyramid copy and our
+    // tables for the trace.
+    restore(cmd, list, ls.wpyr, false);
+    for (size_t k = 0; k < l.tables.size(); ++k)
+        list->SetGraphicsRootDescriptorTable(l.tables[k].param, handles[k]);
+    return nullptr;
+}
+
+void wpyr_draw(command_list *cmd, list_state &ls)
+{
+    const char *why = wpyr_bind(cmd, ls);
+    if (why == nullptr)
+    {
+        ls.wpyr_bound = true;
+        return;
+    }
+    log_once(std::string("water pyramid: ") + why + ". Those draws keep the plain copy");
+    put_game_heaps(cmd, ls);
+    if (ls.wpyr_bound && ls.wpyr_plain != 0)
+        reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native())
+            ->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(ls.wpyr_plain));
+    ls.wpyr_bound = false;
+}
+
+// ---------------------------------------------------------------- the water's environment fallback, under g_record_lock
+// The map of what the screen showed (ping-pong), the trace's rays and intensity and the trace's constants are made
+// and filled at the trace draw (wenv_draw). The fill at the resolve reads them (wenv_fill).
+
+texture g_wenv_map[2], g_wenv_dist[2], g_wenv_state[2], g_wenv_ray, g_wenv_rayi, g_wenv_rows;
+texture g_wenv_colour; // our copy of the trace's o0 for the resolve, filled where the map applies
+int g_wenv_cur = 0;
+uint64_t g_wenv_frame = 0, g_wenv_gather_frame = 0, g_wenv_gathers = 0; // present count + 1 of the last pass / gather
+std::atomic<float> g_wenv_strength{0.0f}, g_wenv_smoothing{0.7f};
+std::atomic<bool> g_wenv_views{false}; // the past views too (Environment fallback 2)
+// The map is centered at an anchor and ages by time. 4096 x 512 with the rows warped toward 10 degrees of latitude
+// (strength 8). Most texels sit near the horizon, where water reflections look.
+const uint32_t WENV_W = 4096, WENV_H = 512;
+const float WENV_WARP = 8.0f, WENV_WARP_CENTER = 10.0f * 0.0174532925f;
+const float WENV_TOLERANCE = 0.15f;         // the ray point within 15% of the stored surface distance
+const float WENV_LEAST = 0.25f;             // least coverage that counts as a surface
+const float WENV_FULL = 0.75f;              // coverage that counts as full confidence
+const uint32_t WENV_BISECT = 6;             // bisections of the march
+const float WENV_HALF_LIFE = 300.0f;        // seconds for half the coverage of a direction off screen
+const float WENV_REPLACE_COLOR = 0.5f;      // a revisit whose color differs more (relative, L1) replaces the old value
+const float WENV_REPLACE_DIST = 0.25f;      // the same for the distance (relative)
+const float WENV_RESET = 25.0f;             // meters from the anchor that start the map again at the camera
+const float WENV_TAP_TOL = 3.14159265f / 1024.0f; // an anchored tap within one map texel of its direction
+const float WENV_BLEND = 0.5f;              // a new on-screen value against the old one
+std::chrono::steady_clock::time_point g_wenv_last_gather{};
+// Multi-view (wmv.hlsl): a ring of MV_N past views at half the trace size plus this frame's view (slot MV_N), the
+// views' constants, and the resolve's input made from the fill's result. On wherever the environment fallback runs.
+texture g_mv_color, g_mv_dist, g_mv_meta, g_wenv_mv;
+uint64_t g_mv_frame = 0;           // present count + 1 of the last capture
+uint32_t g_mv_hw = 0, g_mv_hh = 0; // the half size the atlas was made for
+const uint32_t MV_N = 6;           // ring slots (wmv.hlsl MV_MAX_N is the most)
+static_assert(MV_N <= 6, "wmv.hlsl sizes its pick arrays MV_MAX_N = 6");
+const float MV_ANGLE = 10.0f * 0.0174532925f, MV_DIST = 1.0f; // a view joins when it differs by more from every stored
+const float MV_RATIO = 1.5f;       // views whose color scale differs by more (ratio) are dropped
+const float MV_CLEAR = 25.0f;      // meters from the newest view that clear the ring (teleport, load, cut)
+const float MV_CUT = 5.0f;         // a camera move since the previous traced frame (consecutive) that counts as a cut
+const uint32_t MV_STEPS = 96;      // march steps per missed texel: a quarter linear to 2 m, the rest log
+const float MV_VIEWS = 3.0f;       // the most views tested a texel (those facing the ray best)
+const float MV_THICK = 0.3f, MV_THICK_PER = 0.03f; // accepted depth behind a stored surface: m + share of its distance
+const float MV_AGE_FULL = 30.0f, MV_AGE_FADE = 60.0f; // seconds at full weight, then the fade to 0
+const uint32_t MV_TILE = 16;       // wmv.hlsl MV_TILE: the tile minimums' size and the capture's group
+const uint32_t MV_ATLAS_MAX = 16384; // wmv.hlsl MV_ATLAS_MAX: slots wrap to more rows past this width
+// CSMVFill: frustum intervals, tile minimums and the sample jump (wmv.hlsl P2.x 32 / 64 / 512), all exact (WARP:
+// output byte-equal to the plain march); 1024: the views ranked by how much of the ray each sees.
+const uint32_t MV_FILL_FLAGS = 1632u;
+
+// The atlas for n slots of w x h: MV_ATLAS_MAX / w slots a row (wmv.hlsl mv_slot).
+std::pair<uint32_t, uint32_t> mv_atlas_size(uint32_t w, uint32_t h, uint32_t n)
+{
+    const uint32_t cols = std::max(MV_ATLAS_MAX / std::max(w, 1u), 1u), rows = (n + cols - 1) / cols;
+    return {w * std::min(n, cols), h * rows};
+}
+const std::chrono::steady_clock::time_point g_mv_start = std::chrono::steady_clock::now();
+bool g_mv_clear = true;
+
+float mv_seconds()
+{
+    return std::chrono::duration<float>(std::chrono::steady_clock::now() - g_mv_start).count();
+}
+// The rows buffer (4 KB): the trace's constants at 0, the map's state (its center) at byte 1536 (element 96). The fill
+// reads the state there: the dispatch binds 7 SRVs (t7 is the camera block), so a state texture at t7 was never bound.
+const uint32_t WENV_ROWS_BYTES = 4096, WENV_STATE_AT = 1536;
+static_assert(2048 + 256 * (MV_N + 2) <= WENV_ROWS_BYTES, "the views' meta (byte 2048) must fit in the rows buffer");
+static_assert(WENV_STATE_AT + 16 <= 2048, "the map state must not overlap the views' meta");
+const uint32_t WATER_CB1_ROWS = 77, WATER_CB2_ROWS = 17; // the trace's constants: CB1 rows 0..76, then CB2 rows 0..16
+
+// A game resource's first subresource readable as a copy source on this list: the barrier there and back (none when it
+// already is). False when its state is not known on this list or is a write state.
+bool copy_source(list_state &ls, ID3D12Resource *src, std::vector<D3D12_RESOURCE_BARRIER> &to,
+                 std::vector<D3D12_RESOURCE_BARRIER> &back)
+{
+    D3D12_HEAP_PROPERTIES props = {};
+    D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE;
+    if (SUCCEEDED(src->GetHeapProperties(&props, &flags)) && props.Type == D3D12_HEAP_TYPE_UPLOAD)
+        return true; // always in the generic read state
+    uint32_t state = 0;
+    if (!ls.state_of(reinterpret_cast<uint64_t>(src), state) || (state & WRITE_STATES) != 0)
+        return false;
+    if ((state & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0)
+    {
+        const auto s = D3D12_RESOURCE_STATES(state);
+        D3D12_RESOURCE_BARRIER b = transition(src, s, s | D3D12_RESOURCE_STATE_COPY_SOURCE);
+        b.Transition.Subresource = 0;
+        to.push_back(b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        back.push_back(b);
+    }
+    return true;
+}
+
+// The buffer behind a constant buffer register (root descriptor or table) of the bound graphics root signature.
+bool game_cb(const scene_state::root_state &root, const std::vector<param_rec> &params, uint32_t space, uint32_t reg,
+             ID3D12Resource *&res, uint64_t &offset, uint64_t &size)
+{
+    for (size_t i = 0; i < params.size() && i < root.param_count; ++i)
+    {
+        const param_rec &p = params[i];
+        const scene_state::root_value &v = root.params[i];
+        if (!p.table && p.type == descriptor_type::constant_buffer && p.reg == reg && p.space == space)
+        {
+            if (v.kind != scene_state::root_kind::buffer || v.buffer.buffer.handle == 0)
+                return false;
+            res = reinterpret_cast<ID3D12Resource *>(v.buffer.buffer.handle);
+            offset = v.buffer.offset;
+            size = v.buffer.size;
+            return true;
+        }
+        for (const range_rec &r : p.ranges)
+            if (p.table && r.type == descriptor_type::constant_buffer && r.space == space && reg >= r.reg &&
+                (r.count == UINT32_MAX || reg - r.reg < r.count))
+            {
+                if (v.kind != scene_state::root_kind::table)
+                    return false;
+                descriptor_heap heap = {0};
+                uint32_t base = 0;
+                g_device->get_descriptor_heap_offset({v.table}, 0, 0, &heap, &base);
+                const descriptor_tracker *tracker = descriptor_tracker::of(g_device);
+                const buffer_range b =
+                    tracker != nullptr ? tracker->buffer(heap, base + r.offset + (reg - r.reg)) : buffer_range{};
+                if (b.buffer.handle == 0)
+                    return false;
+                res = reinterpret_cast<ID3D12Resource *>(b.buffer.handle);
+                offset = b.offset;
+                size = b.size;
+                return true;
+            }
+    }
+    return false;
+}
+
+// Our copy of the trace's color target: its format and size, with unordered access for the fill. False when it can't
+// be made.
+bool wenv_copy_texture(texture &t, ID3D12Resource *src, DXGI_FORMAT view)
+{
+    D3D12_RESOURCE_DESC d = src->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1 ||
+        d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
+        return false;
+    if (t.res != nullptr)
+    {
+        const D3D12_RESOURCE_DESC o = t.res->GetDesc();
+        if (o.Format == d.Format && o.Width == d.Width && o.Height == d.Height && t.format == view)
+            return true;
+        // Lists recorded earlier may still use it, so it is kept until the device goes.
+        static std::vector<ID3D12Resource *> old;
+        old.push_back(t.res);
+        t.res = nullptr;
+    }
+    d.Alignment = 0;
+    d.MipLevels = 1;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    t.format = view;
+    t.width = uint32_t(d.Width);
+    t.height = d.Height;
+    t.mips = 1;
+    t.output = true; // read by the resolve's pixel shader
+    t.state = canonical(t);
+    if (FAILED(g_native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, t.state, nullptr, IID_PPV_ARGS(&t.res))))
+    {
+        t.res = nullptr;
+        return false;
+    }
+    return true;
+}
+
+// Our rows buffer: the trace's CB1 rows 0..76, then its CB2 rows 0..16.
+bool make_wenv_rows()
+{
+    if (g_wenv_rows.res != nullptr)
+        return true;
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = WENV_ROWS_BYTES;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    g_wenv_rows.buffer = true;
+    g_wenv_rows.width = WENV_ROWS_BYTES / 16;
+    g_wenv_rows.height = 1;
+    g_wenv_rows.state = canonical(g_wenv_rows);
+    if (FAILED(g_native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, g_wenv_rows.state, nullptr,
+                                                 IID_PPV_ARGS(&g_wenv_rows.res))))
+        g_wenv_rows.res = nullptr;
+    return g_wenv_rows.res != nullptr;
+}
+
+// At a water trace draw: the trace's constants copied, the map updated from the scene color (once a frame) and the
+// trace's rays written. nullptr when done, else why not. The pipeline the game's bind set is back on the list after.
+// The heaps are ours: wpyr_draw, which always follows, binds its tables or puts the game's back.
+const char *wenv_bind(command_list *cmd, list_state &ls)
+{
+    auto *list = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
+    if (list == nullptr || g_native == nullptr || g_device == nullptr || g_broken)
+        return "the scene hook is off after an error (see the log)";
+    if (!make_objects())
+        return "our heap, root signature or camera block could not be made";
+    const scene_state::root_state *root = scene_state::root_of(cmd, false);
+    if (root == nullptr || root->layout == 0)
+        return "the trace's root signature is not set at its draw";
+    std::vector<param_rec> params;
+    {
+        std::shared_lock lock(g_layouts_lock);
+        const auto it = g_layouts.find(root->layout);
+        if (it != g_layouts.end())
+            params = it->second;
+    }
+    if (params.empty())
+        return "the trace's root signature was not seen";
+    const scene_state::targets *tg = scene_state::targets_of(cmd);
+    if (tg == nullptr || tg->count == 0 || tg->rtv[0].handle == 0)
+        return "the trace's render target is not known";
+    auto *target = reinterpret_cast<ID3D12Resource *>(g_device->get_resource_from_view(tg->rtv[0]).handle);
+    if (target == nullptr)
+        return "the trace's render target is not known";
+    const D3D12_RESOURCE_DESC td = target->GetDesc();
+    const uint32_t w = uint32_t(td.Width), h = td.Height;
+    // Normal (s4 t0), color (s4 t2), T4 (s4 t3), surface (s4 t4), the intensity mask (s1 t13).
+    const uint32_t spaces[5] = {4, 4, 4, 4, 1}, regs[5] = {0, 2, 3, 4, 13};
+    ID3D12Resource *res[5] = {};
+    DXGI_FORMAT format[5] = {};
+    uint32_t state[5] = {};
+    bool known[5] = {};
+    for (int i = 0; i < 5; ++i)
+    {
+        if (!game_srv(*root, params, spaces[i], regs[i], res[i], format[i]))
+            return "a texture of the trace was not found";
+        const D3D12_RESOURCE_DESC d = res[i]->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1)
+            return "a texture of the trace is not a plain 2D texture";
+        // A state no barrier on this list recorded: the texture is bound to the trace's pixel shader at this draw, so
+        // it is in a shader resource state (or promotes from common). It is read as it is, with no barrier.
+        known[i] = ls.state_of(reinterpret_cast<uint64_t>(res[i]), state[i]);
+        if (known[i] && (state[i] & WRITE_STATES) != 0)
+            return "a texture of the trace is in a write state at the trace";
+    }
+    ID3D12Resource *cb[2] = {};
+    uint64_t at[2] = {}, size[2] = {};
+    const uint32_t cb_spaces[2] = {1, 6}, need[2] = {WATER_CB1_ROWS * 16, WATER_CB2_ROWS * 16};
+    for (int i = 0; i < 2; ++i)
+        if (!game_cb(*root, params, cb_spaces[i], 0, cb[i], at[i], size[i]) || (size[i] != 0 && size[i] < need[i]) ||
+            at[i] + need[i] > cb[i]->GetDesc().Width)
+            return "the trace's constants were not found or are too small";
+    if (!make_wenv_rows())
+        return "our constant copy could not be made";
+    bool made = false;
+    for (int i = 0; i < 2; ++i)
+    {
+        made |= make_texture(g_wenv_map[i], DXGI_FORMAT_R16G16B16A16_FLOAT, WENV_W, WENV_H, 1, false);
+        made |= make_texture(g_wenv_dist[i], DXGI_FORMAT_R16G16_FLOAT, WENV_W, WENV_H, 1, false);
+        made |= make_texture(g_wenv_state[i], DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, false);
+    }
+    make_texture(g_wenv_ray, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, 1, false);
+    make_texture(g_wenv_rayi, DXGI_FORMAT_R16_FLOAT, w, h, 1, false);
+    if (g_broken || g_wenv_ray.res == nullptr || g_wenv_rayi.res == nullptr || g_wenv_map[0].res == nullptr ||
+        g_wenv_map[1].res == nullptr)
+        return "our map or ray textures could not be made";
+    if (made)
+        g_wenv_gathers = 0; // new maps hold nothing
+
+    if (!ls.ours_bound)
+        learn_game_heaps(cmd, ls);
+    if (ls.game_heap_count == 0 || ls.game_heaps[0]->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        return "the game's view heap is not known at the trace";
+    // The constants into our buffer.
+    std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    for (int i = 0; i < 2; ++i)
+        if (!copy_source(ls, cb[i], to, back))
+            return "the trace's constants are not in a readable state on its list";
+    to.push_back(transition(g_wenv_rows.res, g_wenv_rows.state, D3D12_RESOURCE_STATE_COPY_DEST));
+    back.push_back(transition(g_wenv_rows.res, D3D12_RESOURCE_STATE_COPY_DEST, canonical(g_wenv_rows)));
+    list->ResourceBarrier(UINT(to.size()), to.data());
+    list->CopyBufferRegion(g_wenv_rows.res, 0, cb[0], at[0], need[0]);
+    list->CopyBufferRegion(g_wenv_rows.res, need[0], cb[1], at[1], need[1]);
+    list->ResourceBarrier(UINT(back.size()), back.data());
+    g_wenv_rows.state = canonical(g_wenv_rows);
+    // The trace's textures readable from compute (each resource once).
+    std::vector<D3D12_RESOURCE_BARRIER> rto, rback;
+    for (int i = 0; i < 5; ++i)
+    {
+        bool listed = false;
+        for (int k = 0; k < i; ++k)
+            listed |= res[k] == res[i];
+        if (!listed && known[i] && (state[i] & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0)
+        {
+            const auto st = D3D12_RESOURCE_STATES(state[i]);
+            rto.push_back(transition(res[i], st, st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            rback.push_back(transition(res[i], st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, st));
+        }
+    }
+    if (!rto.empty())
+        list->ResourceBarrier(UINT(rto.size()), rto.data());
+    // Normal, color, T4, surface, mask in input slots for dispatch (put back after).
+    const input slots[5] = {INPUT_MATERIAL, INPUT_DEPTH, INPUT_NORMAL, INPUT_ALBEDO, INPUT_AO};
+    game_input saved[5];
+    for (int i = 0; i < 5; ++i)
+    {
+        saved[i] = g_inputs[slots[i]];
+        game_input in;
+        in.create = true;
+        in.res = res[i];
+        in.desc.Format = format[i];
+        in.desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        in.desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        in.desc.Texture2D.MipLevels = 1;
+        g_inputs[slots[i]] = in;
+    }
+    use_our_heap(list, ls);
+    frame f;
+    f.list = list;
+    f.width = w;
+    f.height = h;
+    const uint64_t now = g_present.load() + 1;
+    const bool gather = g_wenv_gather_frame != now;
+    bool ok = true;
+    const int next = gather ? 1 - g_wenv_cur : g_wenv_cur;
+    if (gather)
+    {
+        // Coverage is kept by time: the seconds since the last gather (at most 0.25, so a pause or a load costs little).
+        const auto t = std::chrono::steady_clock::now();
+        const float dt = g_wenv_gathers == 0 ? 0.0f
+                                              : std::clamp(std::chrono::duration<float>(t - g_wenv_last_gather).count(),
+                                                           0.0f, 0.25f);
+        g_wenv_last_gather = t;
+        const float keep = std::exp2(-dt / WENV_HALF_LIFE), blend = WENV_BLEND, tol = WENV_TAP_TOL, reset = WENV_RESET,
+                    rc = WENV_REPLACE_COLOR, rd = WENV_REPLACE_DIST;
+        uint32_t c[16] = {WENV_W, WENV_H};
+        memcpy(&c[2], &WENV_WARP_CENTER, 4);
+        memcpy(&c[15], &WENV_WARP, 4);
+        memcpy(&c[4], &keep, 4);
+        memcpy(&c[6], &blend, 4);
+        memcpy(&c[7], &tol, 4);
+        c[9] = g_wenv_gathers == 0 ? 1u : 0u;
+        c[10] = 1; // anchored
+        memcpy(&c[12], &reset, 4);
+        memcpy(&c[13], &rc, 4);
+        memcpy(&c[14], &rd, 4);
+        const int cur = g_wenv_cur;
+        ok = dispatch(f, pipeline(CSEnvGather, sizeof(CSEnvGather)),
+                      {view::from(INPUT_DEPTH), view::from(INPUT_NORMAL), view::of(g_wenv_rows),
+                       view::of(g_wenv_map[cur]), view::of(g_wenv_dist[cur]), view::of(g_wenv_state[cur])},
+                      {view::of(g_wenv_map[next], 0), view::of(g_wenv_dist[next], 0), view::of(g_wenv_state[next], 0)}, c,
+                      (WENV_W + 7) / 8, (WENV_H + 7) / 8);
+    }
+    if (ok)
+    {
+        const float smoothing = g_wenv_smoothing.load();
+        uint32_t c[16] = {w, h};
+        memcpy(&c[4], &smoothing, 4);
+        ok = dispatch(f, pipeline(CSRayInfo, sizeof(CSRayInfo)),
+                      {view::from(INPUT_MATERIAL), view::from(INPUT_ALBEDO), view::of(g_wenv_rows), view::from(INPUT_AO)},
+                      {view::of(g_wenv_ray, 0), view::of(g_wenv_rayi, 0)}, c, (w + 7) / 8, (h + 7) / 8);
+    }
+    // Multi-view: once a frame, decide whether this view joins the ring, then capture it (and slot MV_N, this frame).
+    bool mv_captured = false;
+    if (ok && gather && g_wenv_views.load())
+    {
+        const uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2;
+        bool made = false;
+        const auto [aw, ah] = mv_atlas_size(hw, hh, MV_N + 1);
+        made |= make_texture(g_mv_color, DXGI_FORMAT_R11G11B10_FLOAT, aw, ah, 1, false);
+        // below the slots each slot's tile minimums (wmv.hlsl mv_tile_at)
+        made |= make_texture(g_mv_dist, DXGI_FORMAT_R16_FLOAT, aw, ah + ah / hh * ((hh + MV_TILE - 1) / MV_TILE), 1,
+                             false);
+        made |= make_texture(g_mv_meta, DXGI_FORMAT_R32_FLOAT, 32, MV_N + 2, 1, false);
+        if (!g_broken && g_mv_color.res != nullptr && g_mv_dist.res != nullptr && g_mv_meta.res != nullptr)
+        {
+            const bool clear = g_mv_clear || made;
+            g_mv_clear = false;
+            const float angle = MV_ANGLE, dist = MV_DIST, now_s = mv_seconds(), ratio = MV_RATIO, jump = MV_CLEAR;
+            uint32_t c[16] = {MV_N};
+            memcpy(&c[4], &angle, 4);
+            memcpy(&c[5], &dist, 4);
+            memcpy(&c[6], &now_s, 4);
+            memcpy(&c[7], &ratio, 4);
+            const float expire = MV_AGE_FULL + MV_AGE_FADE, cut = MV_CUT;
+            c[8] = uint32_t(now);
+            c[9] = clear ? 1u : 0u;
+            memcpy(&c[12], &jump, 4);
+            memcpy(&c[13], &expire, 4);
+            memcpy(&c[14], &cut, 4);
+            mv_captured = dispatch(f, pipeline(CSMVDecide, sizeof(CSMVDecide)),
+                                   {view::from(INPUT_DEPTH), view::from(INPUT_NORMAL), view::of(g_wenv_rows)},
+                                   {view::of(g_mv_meta, 0)}, c, 1, 1);
+            uint32_t k[16] = {MV_N, hw, hh};
+            mv_captured = mv_captured &&
+                          dispatch(f, pipeline(CSMVCapture, sizeof(CSMVCapture)),
+                                   {view::from(INPUT_DEPTH), view::from(INPUT_NORMAL), view::of(g_wenv_rows)},
+                                   {view::of(g_mv_meta, 0), view::of(g_mv_color, 0), view::of(g_mv_dist, 0)}, k,
+                                   (hw + MV_TILE - 1) / MV_TILE, (hh + MV_TILE - 1) / MV_TILE);
+            if (mv_captured)
+            {
+                g_mv_hw = hw;
+                g_mv_hh = hh;
+            }
+            else
+                g_mv_clear = true; // decide may have marked a slot whose capture did not run: start again
+        }
+    }
+    end_batch(list);
+    // The gather's state into the rows buffer, where the fill reads it.
+    if (ok && mv_captured)
+    {
+        // the views' meta (R32_FLOAT 32 x 8) at byte 2048, one 256-byte row a slot (wmv.hlsl reads it there)
+        const D3D12_RESOURCE_BARRIER to[2] = {
+            transition(g_mv_meta.res, g_mv_meta.state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(g_wenv_rows.res, g_wenv_rows.state, D3D12_RESOURCE_STATE_COPY_DEST)};
+        const D3D12_RESOURCE_BARRIER back[2] = {
+            transition(g_mv_meta.res, D3D12_RESOURCE_STATE_COPY_SOURCE, g_mv_meta.state),
+            transition(g_wenv_rows.res, D3D12_RESOURCE_STATE_COPY_DEST, g_wenv_rows.state)};
+        list->ResourceBarrier(2, to);
+        D3D12_TEXTURE_COPY_LOCATION from = {}, into = {};
+        from.pResource = g_mv_meta.res;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        into.pResource = g_wenv_rows.res;
+        into.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        into.PlacedFootprint.Offset = 2048;
+        into.PlacedFootprint.Footprint = {g_mv_meta.format, g_mv_meta.width, g_mv_meta.height, 1, 256};
+        list->CopyTextureRegion(&into, 0, 0, 0, &from, nullptr);
+        list->ResourceBarrier(2, back);
+    }
+    if (ok && gather)
+    {
+        texture &st = g_wenv_state[next];
+        const D3D12_RESOURCE_BARRIER to[2] = {
+            transition(st.res, st.state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(g_wenv_rows.res, g_wenv_rows.state, D3D12_RESOURCE_STATE_COPY_DEST)};
+        const D3D12_RESOURCE_BARRIER back[2] = {
+            transition(st.res, D3D12_RESOURCE_STATE_COPY_SOURCE, st.state),
+            transition(g_wenv_rows.res, D3D12_RESOURCE_STATE_COPY_DEST, g_wenv_rows.state)};
+        list->ResourceBarrier(2, to);
+        D3D12_TEXTURE_COPY_LOCATION from = {}, into = {};
+        from.pResource = st.res;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        into.pResource = g_wenv_rows.res;
+        into.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        into.PlacedFootprint.Offset = WENV_STATE_AT;
+        into.PlacedFootprint.Footprint = {st.format, st.width, st.height, 1, 256};
+        list->CopyTextureRegion(&into, 0, 0, 0, &from, nullptr);
+        list->ResourceBarrier(2, back);
+    }
+    for (int i = 0; i < 5; ++i)
+        g_inputs[slots[i]] = saved[i];
+    if (!rback.empty())
+        list->ResourceBarrier(UINT(rback.size()), rback.data());
+    // The game's compute state and the graphics pipeline its bind set (wpyr_draw swaps in the pyramid copy).
+    restore(cmd, list, ls.wpyr_plain, false);
+    if (!ok)
+        return "a pass could not be recorded (our heap's slice is full or its pipeline failed)";
+    if (gather)
+    {
+        g_wenv_gather_frame = now;
+        g_wenv_cur = next;
+        ++g_wenv_gathers;
+    }
+    if (mv_captured)
+        g_mv_frame = now;
+    g_wenv_frame = now;
+    return nullptr;
+}
+
+void wenv_draw(command_list *cmd, list_state &ls)
+{
+    if (const char *why = wenv_bind(cmd, ls); why != nullptr)
+        log_once(std::string("water environment fallback: ") + why + ". Those frames keep the game's probe");
+}
+
+// The resolve's view tables and where s4 t3 is in them. Cached per layout.
+struct wenv_layout
+{
+    const char *why = nullptr;
+    where colour;
+    std::vector<table_param> tables;
+};
+std::unordered_map<uint64_t, wenv_layout> g_wenv_layouts;
+
+wenv_layout wenv_analyse(uint64_t layout)
+{
+    const auto it = g_wenv_layouts.find(layout);
+    if (it != g_wenv_layouts.end())
+        return it->second;
+    wenv_layout l;
+    std::vector<param_rec> params;
+    {
+        std::shared_lock lock(g_layouts_lock);
+        const auto p = g_layouts.find(layout);
+        if (p != g_layouts.end())
+            params = p->second;
+    }
+    l.colour = find_srv(params, 4, 3);
+    bool unbounded = false, mixed = false;
+    uint32_t size = 0;
+    for (size_t i = 0; i < params.size(); ++i)
+    {
+        const param_rec &p = params[i];
+        if (!p.table)
+            continue;
+        table_param tp;
+        tp.param = uint32_t(i);
+        int samplers = 0;
+        for (const range_rec &r : p.ranges)
+        {
+            if (r.count == UINT32_MAX)
+                unbounded = true;
+            else
+                tp.size = std::max(tp.size, r.offset + r.count);
+            samplers += r.type == descriptor_type::sampler;
+        }
+        tp.sampler = samplers != 0;
+        mixed |= samplers != 0 && size_t(samplers) != p.ranges.size();
+        if (!tp.sampler)
+            size += tp.size;
+        l.tables.push_back(tp);
+    }
+    if (params.empty())
+        l.why = "the resolve's root signature was not seen";
+    else if (!l.colour.table)
+        l.why = "the resolve's s4 t3 is not in a descriptor table";
+    else if (unbounded || mixed)
+        l.why = "a table of the resolve is unbounded or mixes samplers with views";
+    else if (size > 2048)
+        l.why = "the resolve's tables are too large to copy";
+    g_wenv_layouts[layout] = l;
+    return l;
+}
+
+// At the water resolve: copies the trace's color, fills it from the map and binds the resolve's tables with our copy.
+// nullptr when done, else why not. Only with this frame's map and rays at the trace's size.
+const char *wenv_fill(command_list *cmd, list_state &ls)
+{
+    auto *list = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
+    if (list == nullptr || g_native == nullptr || g_device == nullptr || g_broken)
+        return "the scene hook is off after an error (see the log)";
+    if (g_wenv_frame != g_present.load() + 1)
+        return "no map this frame (the trace's pass did not run)";
+    if (!make_objects())
+        return "our heap, root signature or camera block could not be made";
+    const scene_state::root_state *root = scene_state::root_of(cmd, false);
+    if (root == nullptr || root->layout == 0)
+        return "the resolve's root signature is not set at its draw";
+    const wenv_layout l = wenv_analyse(root->layout);
+    if (l.why != nullptr)
+        return l.why;
+    std::vector<param_rec> params;
+    {
+        std::shared_lock lock(g_layouts_lock);
+        const auto it = g_layouts.find(root->layout);
+        if (it != g_layouts.end())
+            params = it->second;
+    }
+    ID3D12Resource *src = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    if (!game_srv(*root, params, 4, 3, src, format))
+        return "the resolve's s4 t3 view was not found";
+    if (format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+        return "the trace's color target is not RGBA16F";
+    const D3D12_RESOURCE_DESC d0 = src->GetDesc();
+    const uint32_t w = uint32_t(d0.Width), h = d0.Height;
+    if (g_wenv_ray.res == nullptr || g_wenv_ray.width != w || g_wenv_ray.height != h)
+        return "the trace's rays are not at this size";
+    uint32_t state = 0;
+    if (!ls.state_of(reinterpret_cast<uint64_t>(src), state) || (state & WRITE_STATES) != 0)
+        return "the state of the trace's color is not known on the resolve's list, or a write state";
+    for (const table_param &t : l.tables)
+        if (t.param >= root->param_count || root->params[t.param].kind != scene_state::root_kind::table)
+            return "a table of the resolve is not set at its draw";
+    if (!wenv_copy_texture(g_wenv_colour, src, format))
+        return "our copy of the trace's color could not be made";
+    // Multi-view: this frame's views are captured at this size. Then the resolve reads g_wenv_mv, which CSMVFill
+    // writes from the fill's result in full.
+    const bool mv_now = g_wenv_views.load() && g_mv_frame == g_present.load() + 1 && g_mv_hw == (w + 1) / 2 &&
+                        g_mv_hh == (h + 1) / 2 && g_mv_meta.res != nullptr;
+    if (mv_now)
+    {
+        make_texture(g_wenv_mv, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, 1, true);
+        if (g_broken || g_wenv_mv.res == nullptr)
+            return "our multi-view output could not be made";
+    }
+
+    if (!ls.ours_bound)
+        learn_game_heaps(cmd, ls);
+    if (ls.game_heap_count == 0 || ls.game_heaps[0]->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        return "the game's view heap is not known at the resolve";
+    // The resolve's tables in our heap, s4 t3 with our copy. Made before anything is recorded.
+    std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> handles(l.tables.size());
+    for (size_t k = 0; k < l.tables.size(); ++k)
+    {
+        const table_param &t = l.tables[k];
+        const uint64_t game = root->params[t.param].table;
+        handles[k] = {game};
+        if (t.sampler)
+            continue;
+        span copy;
+        if (!allocate(t.size, copy))
+            return "our heap's slice for this frame is full";
+        descriptor_heap heap = {0};
+        uint32_t base = 0;
+        g_device->get_descriptor_heap_offset({game}, 0, 0, &heap, &base);
+        for (uint32_t slot = 0; slot < t.size; ++slot)
+            if (long(t.param) == l.colour.param && slot == l.colour.offset)
+                texture_srv(mv_now ? g_wenv_mv : g_wenv_colour, -1, copy.cpu_at(slot));
+            else
+                g_native->CopyDescriptorsSimple(1, copy.cpu_at(slot), game_slot(heap, base + slot),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        handles[k] = copy.gpu;
+    }
+    // Our copy starts as the trace's bytes: texels the map does not reach stay bit for bit.
+    {
+        std::vector<D3D12_RESOURCE_BARRIER> to, back;
+        if (!copy_source(ls, src, to, back))
+            return "the trace's color can't be copied on the resolve's list";
+        to.push_back(transition(g_wenv_colour.res, g_wenv_colour.state, D3D12_RESOURCE_STATE_COPY_DEST));
+        back.push_back(transition(g_wenv_colour.res, D3D12_RESOURCE_STATE_COPY_DEST, canonical(g_wenv_colour)));
+        list->ResourceBarrier(UINT(to.size()), to.data());
+        D3D12_TEXTURE_COPY_LOCATION from = {}, into = {};
+        from.pResource = src;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        into.pResource = g_wenv_colour.res;
+        into.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&into, 0, 0, 0, &from, nullptr);
+        list->ResourceBarrier(UINT(back.size()), back.data());
+        g_wenv_colour.state = canonical(g_wenv_colour);
+    }
+    // The trace's color readable from compute for the pass.
+    const auto s = D3D12_RESOURCE_STATES(state);
+    const bool move = (state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    if (move)
+    {
+        const D3D12_RESOURCE_BARRIER b = transition(src, s, s | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+    }
+    game_input in;
+    in.create = true;
+    in.res = src;
+    in.desc.Format = format;
+    in.desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    in.desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    in.desc.Texture2D.MipLevels = 1;
+    const game_input saved = g_inputs[INPUT_DEPTH];
+    g_inputs[INPUT_DEPTH] = in;
+    use_our_heap(list, ls);
+    frame f;
+    f.list = list;
+    f.width = w;
+    f.height = h;
+    const float strength = g_wenv_strength.load(), tolerance = WENV_TOLERANCE, least = WENV_LEAST, full = WENV_FULL;
+    uint32_t c[16] = {w, h};
+    memcpy(&c[6], &strength, 4);
+    memcpy(&c[7], &tolerance, 4);
+    c[11] = WENV_BISECT;
+    memcpy(&c[10], &WENV_WARP_CENTER, 4);
+    memcpy(&c[12], &least, 4);
+    memcpy(&c[13], &full, 4);
+    memcpy(&c[14], &WENV_WARP, 4);
+    const int e = g_wenv_cur;
+    const bool filled = dispatch(f, pipeline(CSEnvFill, sizeof(CSEnvFill)),
+                                 {view::from(INPUT_DEPTH), view(), view::of(g_wenv_map[e]), view::of(g_wenv_dist[e]),
+                                  view::of(g_wenv_ray), view::of(g_wenv_rayi), view::of(g_wenv_rows)},
+                                 {view::of(g_wenv_colour, 0)}, c, (w + 7) / 8, (h + 7) / 8);
+    // Multi-view after the fill: every texel of g_wenv_mv from g_wenv_colour, missed ones through the stored views.
+    bool mv_done = false;
+    if (filled && mv_now)
+    {
+        const float hhf = float(g_mv_hh), now_s = mv_seconds(), thick = MV_THICK, per = MV_THICK_PER,
+                    full_age = MV_AGE_FULL, fade = MV_AGE_FADE;
+        uint32_t m[16] = {w, h, MV_N, g_mv_hw};
+        memcpy(&m[4], &hhf, 4);
+        memcpy(&m[5], &now_s, 4);
+        memcpy(&m[6], &thick, 4);
+        memcpy(&m[7], &per, 4);
+        m[8] = MV_FILL_FLAGS;
+        m[11] = MV_STEPS;
+        memcpy(&m[12], &full_age, 4);
+        memcpy(&m[13], &fade, 4);
+        memcpy(&m[14], &MV_VIEWS, 4);
+        mv_done = dispatch(f, pipeline(CSMVFill, sizeof(CSMVFill)),
+                           {view::from(INPUT_DEPTH), view::of(g_wenv_colour), view::of(g_wenv_rows), view::of(g_mv_color),
+                            view::of(g_mv_dist), view::of(g_wenv_ray), view::of(g_wenv_rayi)},
+                           {view::of(g_wenv_mv, 0)}, m, (w + 7) / 8, (h + 7) / 8);
+    }
+    end_batch(list);
+    g_inputs[INPUT_DEPTH] = saved;
+    if (move)
+    {
+        const D3D12_RESOURCE_BARRIER b = transition(src, s | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s);
+        list->ResourceBarrier(1, &b);
+    }
+    // The resolve's pipeline back (our pass replaced it) with the game's compute state. Without the pass the resolve
+    // reads the game's target (wenv_fill_draw puts the game's heaps back).
+    restore(cmd, list, ls.wenv_resolve, false);
+    if (!filled || g_broken || (mv_now && !mv_done))
+        return "the fill could not be recorded (our heap's slice is full or its pipeline failed)";
+    for (size_t k = 0; k < l.tables.size(); ++k)
+        list->SetGraphicsRootDescriptorTable(l.tables[k].param, handles[k]);
+    return nullptr;
+}
+
+void wenv_fill_draw(command_list *cmd, list_state &ls)
+{
+    if (const char *why = wenv_fill(cmd, ls); why != nullptr)
+    {
+        log_once(std::string("water environment fallback: ") + why + ". Those resolves read the game's target");
+        put_game_heaps(cmd, ls);
+    }
+}
+
+// Before any other GPU work on a list that has our heap, the game's heaps and tables go back.
 void game_work(command_list *cmd)
 {
     if (g_lists_on_ours.load(std::memory_order_relaxed) == 0)
@@ -1475,6 +2590,36 @@ void game_work(command_list *cmd)
 
 bool on_draw(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
 {
+    if (g_route_gen.load(std::memory_order_relaxed) != 0)
+        if (list_state *ls = cmd->get_private_data<list_state>(); ls != nullptr && ls->wpyr != 0)
+        {
+            std::lock_guard lock(g_record_lock);
+            if (ls->route_gen == g_route_gen.load() && g_wpyr_on.load())
+            {
+                if (g_wenv_on.load())
+                    wenv_draw(cmd, *ls);
+                wpyr_draw(cmd, *ls);
+                return false; // a water trace draw: nothing else of the hook applies
+            }
+            // The route switched since the trace was bound: the plain copy with the game's heaps.
+            put_game_heaps(cmd, *ls);
+            if (ls->wpyr_bound && ls->wpyr_plain != 0)
+                reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native())
+                    ->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(ls->wpyr_plain));
+            ls->wpyr = ls->wpyr_plain = 0;
+            ls->wpyr_bound = false;
+        }
+    if (g_wenv_on.load(std::memory_order_relaxed))
+        if (list_state *ls = cmd->get_private_data<list_state>(); ls != nullptr && ls->wenv_resolve != 0)
+        {
+            if (ls->route_gen == g_route_gen.load() && g_wpyr_on.load())
+            {
+                std::lock_guard lock(g_record_lock);
+                wenv_fill_draw(cmd, *ls);
+                return false; // the water resolve: nothing else of the hook applies
+            }
+            ls->wenv_resolve = 0;
+        }
     if (g_on.load(std::memory_order_relaxed))
     {
         list_state &ls = state_of(cmd);
@@ -1498,13 +2643,13 @@ bool on_indirect(command_list *cmd, indirect_command type, resource, uint64_t, u
 {
     if (type == indirect_command::dispatch)
     {
-            game_work(cmd);
+        game_work(cmd);
         return false;
     }
     return on_draw(cmd, 0, 0, 0, 0);
 }
 
-// At the game's AO history pass: the target it reads its motion vectors from (space-4 t4 there).
+// At the game's AO history pass, the target it reads its motion vectors from at space-4 t4.
 void find_motion(command_list *cmd)
 {
     const scene_state::root_state *root = scene_state::root_of(cmd, true);
@@ -1549,7 +2694,7 @@ bool on_dispatch(command_list *cmd, uint32_t, uint32_t, uint32_t)
     return false;
 }
 
-// The game set a table (or a root signature) while our heap was on the list: its heaps back first, then all tables.
+// The game set a table or root signature while our heap was on the list. Its heaps go back first, then all tables.
 void on_bind_tables(command_list *cmd, shader_stage, pipeline_layout, uint32_t, uint32_t, const descriptor_table *,
                     uint32_t, const uint32_t *)
 {
@@ -1571,7 +2716,8 @@ bool on_clear_uav_float(command_list *cmd, resource_view, const float[4], uint32
 void on_barrier(command_list *cmd, uint32_t count, const resource *resources, const resource_usage *,
                 const resource_usage *after)
 {
-    if (!g_on.load(std::memory_order_relaxed))
+    if (!g_on.load(std::memory_order_relaxed) && !g_wpyr_on.load(std::memory_order_relaxed) &&
+        !g_wenv_on.load(std::memory_order_relaxed))
         return;
     list_state &ls = state_of(cmd);
     for (uint32_t i = 0; i < count; ++i)
@@ -1619,7 +2765,8 @@ void on_reset(command_list *cmd)
         if (s->ours_bound)
             --g_lists_on_ours;
         s->lighting = s->ssr = s->fallback = s->current = 0;
-        s->ssr_bound = s->lit = s->ours_bound = false;
+        s->ssr_bound = s->lit = s->ours_bound = s->wpyr_bound = false;
+        s->wpyr = s->wpyr_plain = s->wenv_resolve = 0;
         s->states.clear();
     }
 }
@@ -1655,6 +2802,8 @@ void register_events()
 void unregister_events()
 {
     g_on = false;
+    g_wpyr_on = false;
+    g_wenv_on = false;
     reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_list);
     reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset);
     reshade::unregister_event<reshade::addon_event::close_command_list>(on_close);
@@ -1690,7 +2839,7 @@ void enable_for(uint32_t user, bool on)
     const uint32_t before = on ? g_users.fetch_or(bit) : g_users.fetch_and(~bit);
     const uint32_t after = on ? before | bit : before & ~bit;
     g_on = after != 0;
-    // The surface reflections relearn the gloss export each time it is switched (as when it was the only user).
+    // The gloss export is relearned whenever the surface reflections switch, or the hook as a whole does.
     if (user == USER_SSR2 || before == 0 || after == 0)
         g_gloss_state = 0;
     if (on && (user == USER_SSR2 || before == 0))
@@ -1700,5 +2849,30 @@ void enable_for(uint32_t user, bool on)
 bool enabled()
 {
     return g_on.load() && !g_broken.load();
+}
+
+void wpyr_enable(bool on)
+{
+    if (g_wpyr_on.exchange(on) != on)
+    {
+        ++g_route_gen;
+        dd_log(reshade::log::level::info, on ? "scene hook: water pyramid route on" : "scene hook: water pyramid route off");
+    }
+}
+
+void wenv_set(float strength, float smoothing, bool views)
+{
+    g_wenv_strength = strength;
+    g_wenv_smoothing = smoothing;
+    if (g_wenv_views.exchange(views) != views)
+        dd_log(reshade::log::level::info, views ? "scene hook: water environment fallback past views on"
+                                                : "scene hook: water environment fallback past views off");
+    const bool on = strength > 0.0f;
+    if (g_wenv_on.exchange(on) != on)
+    {
+        ++g_route_gen;
+        dd_log(reshade::log::level::info, on ? "scene hook: water environment fallback on"
+                                             : "scene hook: water environment fallback off");
+    }
 }
 } // namespace scene

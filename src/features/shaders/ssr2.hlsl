@@ -3,12 +3,12 @@
 // Based on AMD FidelityFX SSSR (Stochastic Screen Space Reflections, MIT license, Copyright (c) 2020 Advanced Micro
 // Devices, Inc.): the hierarchical depth traversal (step to the next cell border, go up a level when a whole cell is
 // skipped, down when the ray reaches the surface), one GGX-sampled ray per pixel, temporal accumulation and a
-// spatial resolve. Written for this add-on; no FidelityFX source is included.
+// spatial resolve. Written for this add-on. No FidelityFX source is included.
 //
-// Roughness: the game's own sun specular uses GGX with alpha^2 = (1 - g)^4 (5859ADE677D4FDF1 lines 672-674 and
-// 766-770, g = s1 t8.y). So roughness r = 1 - g and alpha = r^2 here too: our lobe matches the game's highlight.
+// Roughness: the game's own sun specular (5859ADE677D4FDF1) uses GGX with alpha^2 = (1 - g)^4, g = s1 t8.y. So
+// roughness r = 1 - g and alpha = r^2 here too. Our lobe matches the game's highlight.
 //
-// Output of the final pass (read by the patched lighting at space-2 t14): rgb = reflected colour in this frame's
+// Output of the final pass (read by the patched lighting at space-2 t14): rgb = reflected color in this frame's
 // exposed units (the lighting divides by its exposure), a = confidence x strength. A miss gives a = 0, so the
 // game's probe reflection stays.
 
@@ -17,21 +17,21 @@
 Texture2D<float> Pyramid : register(t0);      // forward depth, all mips
 Texture2D<float4> Normals : register(t1);     // world normal, w roughness
 Texture2D<float> LinearDepth : register(t2);  // meters, mip 1 = half resolution
-Texture2D<float4> Capture : register(t3);     // last frame's lit colour, exposed units, mips
+Texture2D<float4> Capture : register(t3);     // last frame's lit color, exposed units, mips
 Texture2D<float4> GameAlbedo : register(t4);  // s1 t6, w material id / 255
 Texture2D<float4> GameMaterial : register(t5); // s1 t8, w separates grass from cloth in class 15
-Texture2D<float2> Motion : register(t6);      // the shared motion (trace only; t6 is the resolve's input later)
+Texture2D<float2> Motion : register(t6);      // the shared motion, trace only (t6 is the resolve's input later)
 StructuredBuffer<float4> Cam : register(t7);
 
 RWTexture2D<float4> Out : register(u0);
 
 #define FLAG_FINAL 16u // the pass writes the texture the lighting reads
-#define FLAG_CHARACTERS 128u      // character surfaces (cloth, armour, fur: class 15 with low t8.w) get ours too
+#define FLAG_CHARACTERS 128u      // character surfaces (cloth, armor, fur: class 15 with low t8.w) get ours too
 #define FLAG_NO_CHARACTER_HITS 256u // a ray that ends on a character counts as a miss (the probe stays)
 
 // A character's surface by the ids one view showed (skin 23, beard 24, hair 27, class 15 with low t8.w). Ids are
-// not fixed materials across views: used only for the Characters and CharacterHits switches, never for the
-// reflects mask (that comes from the game's lighting, see CSPrepare).
+// not fixed materials across views. So they are used only for the Characters and CharacterHits switches. The
+// reflects mask comes from the game's lighting (see CSPrepare).
 bool character(uint2 full)
 {
     const uint id = (uint)round(GameAlbedo.Load(int3(full, 0)).w * 255.0);
@@ -139,10 +139,9 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
     const float2 uv = (full + 0.5) / size;
     const float fd = Pyramid.Load(int3(full, 0));
     const float3 pos = position_of(inv, uv, device_depth(fd, reversed));
-    // Moving things (characters, animals, cloth in wind): the game's motion differs from what the camera alone
-    // gives. Ours flickered on wet armour there. They fade to the game's probe reflection:
-    // fully ours below 1 px of own motion, fully the probe from 4 px, a smooth blend between (no switching when a
-    // character starts or stops moving; the temporal pass smooths it further). 1 px leaves room for jitter.
+    // Moving things (characters, animals, cloth in wind) have motion beyond the camera's. Ours flickers on wet
+    // armor there. So they fade to the game's probe reflection. Fully ours below 1 px of own motion, fully the probe
+    // from 4 px, a smooth blend between. 1 px leaves room for jitter.
     float still = 1.0;
     {
         const reprojected cam_only = reproject(Cam, pos);
@@ -159,7 +158,7 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
     const float3 n = nr.xyz;
 
     float2 u = random2(id.xy, P2.x);
-    u.x *= P1.w; // keep to the core of the lobe; the spatial and temporal passes blur the rest
+    u.x *= P1.w; // keep to the core of the lobe. The spatial and temporal passes blur the rest.
     const float3 h = sample_ggx(-v, n, rough * rough, u);
     float3 r = reflect(v, h);
     if (dot(r, n) <= 0.0)
@@ -223,12 +222,11 @@ Texture2D<float4> Accumulated : register(t6);
 float4 finish(float4 v, float2 uv, uint2 full)
 {
     const bool final_write = (P2.y & FLAG_FINAL) != 0;
-    // Pixels without our reflection get exactly 0 at the last write. The trace writes 0 there, but the temporal pass
-    // (3x3 clamp, bilinear history), the spatial pass (8 taps into a centre of 0) and the upsample (4 taps) carry
-    // neighbours' values into them.
+    // Pixels without our reflection get exactly 0 at the last write. The trace writes 0 there. The temporal pass,
+    // the spatial pass and the upsample still carry neighbors' values into them.
     const bool drop = excluded(full);
-    // Seam guard: where our confidence is below 1/1024 (or the value is broken) the texture holds exactly (0, 0, 0, 0).
-    // The lighting's P + c (S / E - P) is then P + 0 x (0 - P) = P, bit for bit the game's probe reflection.
+    // Seam guard. Where our confidence is below 1/1024, or the value is broken, the texture holds exactly 0. The
+    // lighting's P + c (S / E - P) is then P + 0 x (0 - P) = P, bit for bit the game's probe reflection.
     const bool bad = any((asuint(v) & 0x7F800000u) == 0x7F800000u);
     const float c = !bad && !drop && v.a >= 1.0 / 1024.0 ? saturate(v.a) : 0.0;
     const float3 s = c > 0.0 ? v.rgb / v.a : 0.0;
@@ -244,7 +242,7 @@ void CSSpatial(uint3 id : SV_DispatchThreadID)
     const float2 scale = float2(P0.zw) / float2(P0.xy);
     const uint2 full = min(uint2(id.xy * scale), P0.zw - 1);
     const float4 nr = Normals.Load(int3(full, 0));
-    // P2.z 0 below full size (three quarters): no depth mip matches, read full resolution at the mapped pixel.
+    // P2.z is 0 at three quarters. No depth mip matches, so it reads full resolution at the mapped pixel.
     const float d = LinearDepth.Load(int3(P2.z == 0 ? full : id.xy, P2.z));
     float4 sum = Accumulated[id.xy];
     const float radius = P1.x * saturate(nr.w) / scale.x;
@@ -298,6 +296,6 @@ void CSUpsample(uint3 id : SV_DispatchThreadID)
             sum += Accumulated[q] * w;
             weight += w;
         }
-    // finish() reads the capture at full resolution here.
+    // finish() runs at full resolution here.
     Out[id.xy] = finish(sum / weight, (id.xy + 0.5) / float2(P0.xy), id.xy);
 }

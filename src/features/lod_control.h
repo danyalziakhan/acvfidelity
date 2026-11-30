@@ -1,9 +1,9 @@
 #pragma once
 
-// Level of detail as the player sets it: the overall detail distance and three per-category distances.
-// Every frame the values applied to the game move toward these targets. They rise gradually and drop back
-// to the game's own values at once during loads, fast travel and camera jumps. The game streams in many
-// models at those moments. Too much detail on top of that can hang the GPU.
+// Level of detail as the player sets it. One overall detail distance and three per-category distances.
+// Every frame the applied values move toward these targets. They rise gradually. During loads, fast travel
+// and camera jumps they drop to the game's own at once. The game streams in many models then, and extra
+// detail on top of that can hang the GPU.
 
 enum lod_category
 {
@@ -24,8 +24,5 @@ bool lod_control_paused();
 bool lod_control_categories();
 // False while the grass grids can't be found, for example before the game world has loaded.
 bool lod_control_grass();
-// True while the guard holds detail below the settings: too much new detail was streaming in at once, for example
-// when the raven climbs fast or flies into a dense area.
-bool lod_control_guarded();
 // Gives the game its own values back. From DLL_PROCESS_DETACH.
 void lod_control_shutdown();

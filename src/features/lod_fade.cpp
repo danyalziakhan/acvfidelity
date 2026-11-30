@@ -3,7 +3,7 @@
 // Component +0x14 switch band (m), +0x18 cross-fade time (s), +0x20 / +0x24 the fast-camera speeds (40 / 50 m/s).
 // Reads go through ReadProcessMemory so a stale pointer fails instead of faulting. Nothing is written unless the
 // fast-camera speeds hold the game's 40 and 50. This mod never changes them.
-// Tested while riding (2026-11-20): 1.5 s made pop-in more visible. 0.25 s looked best. 0 snaps.
+// A long cross-fade keeps pop-in visible longer while riding. 0 snaps.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -73,7 +73,7 @@ void lod_fade_frame()
     // The first component found holds the game's own values.
     if (g_game_fade < 0.0f)
         g_game_fade = fade;
-    // At 0 the game's own value stays. Only a value we wrote is put back. The game may change it freely.
+    // At 0 the game's own value stays. Only a value we wrote is put back, so the game may change it freely.
     if (g_fade > 0.0f)
     {
         if (fade != g_fade)

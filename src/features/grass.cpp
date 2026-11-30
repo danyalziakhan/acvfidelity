@@ -27,7 +27,7 @@ const uint32_t DESCRIPTOR = 0x308;
 const uint32_t KIND = 0x154;
 const uint32_t RANGE = 0x198;
 const uint32_t SHORT_RANGE_GRID = 1;
-// The chain held 8 grids in testing. More means it isn't what we think.
+// The chain holds 8 grids. More than 16 means it isn't the chain we expect.
 const int MAX_GRIDS = 16;
 // Streaming distance of the MainGrid (kind 0) and the LongRangeGrid (kind 2).
 float g_streaming = 1.0f;
@@ -70,10 +70,8 @@ bool grass_apply(uintptr_t lod_object, float multiplier)
     uintptr_t targets[MAX_GRIDS];
     float values[MAX_GRIDS];
     int count = 0;
-    // The main and long-range grids follow while grass is raised. They go back to the game's range when grass does
-    // (loads, the guard).
-    // It follows gradually, 0.5x a second, so a switch never changes the loaded range in one step. Back at 1.0 grass
-    // (a load) it is the game's range at once.
+    // The main and long-range grids follow at 0.5x a second while grass is raised, so a switch never changes the
+    // loaded range in one step. When grass drops to 1.0 on a load, they return to 1.0 at once.
     static float stream_now = 1.0f;
     static auto last = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
