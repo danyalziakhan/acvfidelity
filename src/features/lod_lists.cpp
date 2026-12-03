@@ -45,8 +45,10 @@
 #include <reshade.hpp>
 
 #include "log.h"
+#include "lod_stream_core.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -119,6 +121,10 @@ const size_t AT_PASS_RAISED = 0x480;  // dword: 4 x the pass capacity (pass site
 const size_t AT_PASS_CURRENT = 0x484; // dword: what the per-frame pass sites return now (4 x P, or the game's)
 const size_t AT_RANGE_UNIT = 0x488;   // dword: the raised cluster-range value (the game's 0x4000)
 const size_t AT_RANGE_CALLS = 0x490;  // dword per cluster-range site
+const size_t AT_PASS_STUB = 0x300;    // the pass budget's stub (longer: it keeps the pass objects)
+const size_t AT_PASS_OBJECTS = 0x500; // qword per pass budget call (rdi = the pass object), up to PASS_OBJECTS
+const uint32_t PASS_OBJECTS = 32;
+const int PASS_BUDGET_SITE = 7;       // SITES index of the pass budget (0x16F4AA7)
 
 uint8_t *g_cave = nullptr;
 uint8_t *g_site[SITE_COUNT] = {};
@@ -195,6 +201,29 @@ void build_stubs()
 {
     for (int k = 0; k < SITE_COUNT; ++k)
     {
+        if (SITES[k].raised)
+        {
+            // The pass budget (0x16F49F0: rdi is the pass object; rax, r11 are free at the call):
+            //   mov eax, 1; lock xadd [calls_k], eax; cmp eax, 31; ja done; lea r11, [objects];
+            //   mov [r11 + rax*8], rdi; done: mov eax, [raised]; ret
+            uint8_t *c = g_cave + AT_PASS_STUB;
+            size_t n = 0;
+            c[n++] = 0xB8; put32(c + n, 1); n += 4;
+            c[n++] = 0xF0; c[n++] = 0x0F; c[n++] = 0xC1; c[n++] = 0x05;
+            put32(c + n, rel(c + n - 4, 8, g_cave + AT_CALLS + 4 * k));
+            n += 4;
+            c[n++] = 0x83; c[n++] = 0xF8; c[n++] = uint8_t(PASS_OBJECTS - 1);
+            c[n++] = 0x77; c[n++] = 0x0B; // ja +11 (lea 7 + mov 4)
+            c[n++] = 0x4C; c[n++] = 0x8D; c[n++] = 0x1D;
+            put32(c + n, rel(c + n - 3, 7, g_cave + AT_PASS_OBJECTS));
+            n += 4;
+            c[n++] = 0x49; c[n++] = 0x89; c[n++] = 0x3C; c[n++] = 0xC3; // mov [r11 + rax*8], rdi
+            c[n++] = 0x8B; c[n++] = 0x05;
+            put32(c + n, rel(c + n - 2, 6, g_cave + (SITES[k].pass ? AT_PASS_RAISED : AT_RAISED)));
+            n += 4;
+            c[n++] = 0xC3;
+            continue;
+        }
         uint8_t *c = g_cave + STUB_STEP * k;
         size_t n = 0;
         // lock inc dword [rip+calls_k]
@@ -290,6 +319,80 @@ void range_note(uintptr_t o)
     dd_log(ok == RANGE_SITE_COUNT ? reshade::log::level::info : reshade::log::level::warning, text);
 }
 
+// The live pass capacity (lod_stream_core.h). The pass lists +0x18B8 / +0x1BF8 keep their buffers at the startup
+// size; their capacity field [list+0x40], each pass object's budget [pass+0x44] (P x its factor: 0x171DA00 declares
+// 9969's U1 / U2 from it each frame, so the own memory follows) and the per-frame pass users (4 P) take the live P.
+pass_policy g_policy(0);
+bool g_pass_live = false;
+uint32_t g_pass_now = 0;     // P written, 0 before the first write
+uint32_t g_pass_seen = 0;    // pass budget calls looked at
+uint32_t g_pass_count = 0;   // pass objects kept
+uintptr_t g_pass_object[PASS_OBJECTS] = {};
+float g_pass_factor[PASS_OBJECTS] = {};
+std::atomic<uint32_t> g_stream_min{0xFFFFFFFFu}; // the frame's smallest consumer stream view (entries), lod_stream.cpp
+std::atomic<uint32_t> g_stream_bad{0};            // consumer draws whose stream view had no size or stride
+
+bool write_dword(uintptr_t address, uint32_t value)
+{
+    SIZE_T done = 0;
+    return address > 0x10000 &&
+           WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(address), &value, 4, &done) && done == 4;
+}
+
+// Pass objects made since the last look. Their budget holds the startup P x their factor.
+bool pass_refresh()
+{
+    const uint32_t calls = std::min<uint32_t>(cave_dword(AT_CALLS + 4 * PASS_BUDGET_SITE), PASS_OBJECTS);
+    bool added = false;
+    for (uint32_t k = g_pass_seen; k < calls; ++k)
+    {
+        uintptr_t obj = 0;
+        memcpy(&obj, g_cave + AT_PASS_OBJECTS + 8 * k, 8);
+        uint32_t v = 0;
+        if (obj == 0 || !read(obj + 0x44, v) || g_pass_count >= PASS_OBJECTS)
+            continue;
+        g_pass_object[g_pass_count] = obj;
+        g_pass_factor[g_pass_count] = float(v) / float(g_pass_capacity);
+        ++g_pass_count;
+        added = true;
+    }
+    g_pass_seen = calls;
+    return added;
+}
+
+void pass_apply(uint32_t n, const char *why)
+{
+    pass_refresh();
+    const uintptr_t o = object();
+    int lists = 0, passes = 0;
+    for (const unsigned at : {0x18B8u, 0x1BF8u})
+        lists += write_dword(o + at + 0x40, n) ? 1 : 0;
+    uint32_t largest = 0;
+    for (uint32_t k = 0; k < g_pass_count; ++k)
+    {
+        const uint32_t budget = std::max(1u, uint32_t(float(n) * g_pass_factor[k]));
+        largest = std::max(largest, budget);
+        passes += write_dword(g_pass_object[k] + 0x44, budget) ? 1 : 0;
+    }
+    InterlockedExchange(reinterpret_cast<volatile LONG *>(g_cave + AT_PASS_CURRENT), LONG(4 * n));
+    const bool changed = n != g_pass_now;
+    g_pass_now = n;
+    if (!changed)
+        return;
+    char text[320];
+    snprintf(text, sizeof(text),
+             "LOD lists: pass capacity %u %s (instance stream %s, smallest view %u entries; startup %u, game %u): %d "
+             "pass lists, %d of %u pass budgets, own memory per pass %.1f MiB",
+             n, why,
+             g_policy.state() == pass_policy::measured ? "read" : g_policy.state() == pass_policy::unreadable
+                                                                     ? "not readable"
+                                                                     : "not read yet",
+             g_policy.smallest_view() == 0xFFFFFFFFu ? 0u : g_policy.smallest_view(), g_pass_capacity,
+             GAME_CAPACITY >> 2, lists, passes, g_pass_count, double(largest) * 80.0 / 1048576.0);
+    dd_log(g_policy.state() == pass_policy::unreadable ? reshade::log::level::warning : reshade::log::level::info,
+           text);
+}
+
 // The constructor may still be running when its first call is seen, so a mismatch is read again for ARM_FRAMES
 // frames before the game's limits are kept.
 const uint64_t ARM_FRAMES = 300;
@@ -316,10 +419,14 @@ void arm()
         uint32_t pass_list = 0;
         read(o + 0x18B8 + 0x40, pass_list);
         InterlockedExchange(reinterpret_cast<volatile LONG *>(g_cave + AT_CURRENT), LONG(g_capacity));
-        // The per-frame pass users follow only when the pass list holds the raised pass capacity.
-        if (pass_list == g_pass_capacity)
-            InterlockedExchange(reinterpret_cast<volatile LONG *>(g_cave + AT_PASS_CURRENT), LONG(4 * g_pass_capacity));
+        // The pass capacity is switched live only when both pass lists hold the raised value. It starts at the
+        // game's own (pass_policy) and follows the instance stream once that was read (lod_lists_frame).
+        uint32_t pass_list2 = 0;
+        read(o + 0x1BF8 + 0x40, pass_list2);
+        g_pass_live = pass_list == g_pass_capacity && pass_list2 == g_pass_capacity;
         g_armed = true;
+        if (g_pass_live)
+            pass_apply(g_policy.p(), "at arming");
         snprintf(text, sizeof(text),
                  "LOD lists: the lists hold capacity %u, the pass list %u. The per-frame limits follow them",
                  g_capacity, pass_list);
@@ -333,8 +440,9 @@ void arm()
     dd_log(reshade::log::level::warning, text);
 }
 
-// The pass capacity: 2 x the largest pass at the window's maxima (236,914 entries), rounded up to 64 Ki, at least
-// cap / 4 (the game's relation).
+// The pass capacity the buffers are made for at load: 2 x the largest pass at the window's maxima (236,914 entries),
+// rounded up to 64 Ki, at least cap / 4 (the game's relation). The game works with less: the smaller of this and the
+// record consumers' instance stream (pass_policy), the game's own until that stream was read.
 uint32_t pass_capacity_for(uint32_t capacity)
 {
     const double peak = 236914.0;
@@ -829,7 +937,7 @@ bool install_at(uint8_t *base, uint32_t capacity, uint32_t pass_capacity, uint32
     for (int k = 0; k < SITE_COUNT; ++k)
     {
         memcpy(&g_original[k], g_site[k] + 1, 4);
-        const int64_t d = (g_cave + STUB_STEP * k) - (g_site[k] + 5);
+        const int64_t d = (g_cave + (SITES[k].raised ? AT_PASS_STUB : STUB_STEP * k)) - (g_site[k] + 5);
         if (d != int64_t(int32_t(d)) || !write_rel(g_site[k], int32_t(d)))
         {
             for (int j = 0; j < k; ++j)
@@ -839,6 +947,7 @@ bool install_at(uint8_t *base, uint32_t capacity, uint32_t pass_capacity, uint32
         }
     }
     g_installed = true;
+    g_policy = pass_policy(g_pass_capacity);
     snprintf(text, sizeof(text),
              "LOD lists: capacity %u, pass capacity %u set at load (function at ACValhalla.exe+0x%llX, %d calls). The "
              "game's are %u, %u",
@@ -935,6 +1044,7 @@ void lod_lists_own_memory(bool above)
                                             : "LOD lists: instance records in the game's frame memory (the game's detail)");
 }
 
+
 void lod_lists_remove()
 {
     if (g_own_on && g_own_site != nullptr && own_matches(OWN_SET))
@@ -957,9 +1067,43 @@ void lod_lists_remove()
     g_installed = false; // the caves stay because a thread may still be in one
 }
 
+void lod_lists_stream_view(uint64_t size_bytes, uint32_t stride)
+{
+    if (size_bytes == 0 || stride == 0)
+    {
+        ++g_stream_bad;
+        return;
+    }
+    const uint32_t e = uint32_t(std::min<uint64_t>(size_bytes / stride, 0xFFFFFFFEu));
+    uint32_t cur = g_stream_min.load(std::memory_order_relaxed);
+    while (e < cur && !g_stream_min.compare_exchange_weak(cur, e))
+    {
+    }
+}
+
+bool lod_lists_pass_ready()
+{
+    return !g_installed || g_arm_failed || (g_armed && (!g_pass_live || g_policy.decided()));
+}
+
 void lod_lists_frame()
 {
     pools_note();
+    if (g_armed && g_pass_live)
+    {
+        const uint32_t e = g_stream_min.exchange(0xFFFFFFFFu);
+        if (e != 0xFFFFFFFFu)
+            g_policy.view(uint64_t(e), 1);
+        if (const uint32_t bad = g_stream_bad.exchange(0); bad != 0)
+            for (uint32_t i = 0; i < std::min(bad, 1u); ++i)
+                g_policy.view(0, 0);
+        const bool changed = g_policy.frame();
+        // New pass objects get the live P too.
+        if (changed || pass_refresh())
+            pass_apply(g_policy.p(), changed ? (g_policy.state() == pass_policy::measured ? "from the instance stream"
+                                                                                         : "the game's (stream not readable)")
+                                             : "for new passes");
+    }
     if (!g_installed || g_armed || g_arm_failed)
         return;
     ++g_frames;

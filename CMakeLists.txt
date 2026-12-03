@@ -26,6 +26,7 @@ add_library(acvfidelity SHARED
     src/features/lod_control.cpp
     src/features/lod_hook.cpp
     src/features/lod_lists.cpp
+    src/features/lod_stream.cpp
     src/features/lod_fade.cpp
     src/features/grass.cpp
     src/features/ssr.cpp

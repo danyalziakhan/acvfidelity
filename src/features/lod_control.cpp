@@ -355,7 +355,8 @@ void lod_control_frame()
             dd_log(reshade::log::level::info, text);
         }
     }
-    else if (g_paused && game_paused)
+    // Detail above the game's waits until the pass capacity is decided (lod_lists.h): the game's own until then.
+    else if (g_paused && (game_paused || !lod_lists_pass_ready()))
         g_hold_until = now + HOLD;
     else if (g_paused && now >= g_hold_until)
     {
@@ -383,9 +384,11 @@ void lod_control_frame()
     if (update)
         update_values(now, frame);
     write_values();
-    bool above = g_distance > 1.0f || g_grass > 1.0f;
+    // The object records' own memory follows the settings, not the applied values: a load drops the applied values
+    // to the game's for about a second, and following them freed and made again the 12 buffers at every load.
+    bool above = g_distance > 1.0f || g_grass > 1.0f || g_target_distance > 1.0f || g_target_grass > 1.0f;
     for (int k = 0; k < LOD_CATEGORIES; ++k)
-        above |= g_applied[k] > 1.0f;
+        above |= g_applied[k] > 1.0f || g_target[k] > 1.0f;
     lod_lists_own_memory(above);
 }
 
@@ -475,6 +478,7 @@ bool lod_control_grass()
 {
     return g_grass_found;
 }
+
 
 void lod_control_shutdown()
 {

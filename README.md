@@ -77,7 +77,7 @@ sections start folded. Click a section's name to open it. Settings that don't ap
 - Riding, the map and menus never lower the detail.
 - During raven flights high above the ground, clutter and grass distance ease to 3.0x and return after landing.
 - Above the game's detail, object records get memory of their own so geometry doesn't break. This uses about
-  450 MB more video memory. SeparateObjectMemory=0 under [LevelOfDetail] shares the memory as the game does. It
+  200 MB more video memory. SeparateObjectMemory=0 under [LevelOfDetail] shares the memory as the game does. It
   is meant for troubleshooting only.
 - The game's object lists and pools are raised at start so high detail doesn't drop objects. In acvfidelity.ini,
   RaiseLimits=0 under [LevelOfDetail] keeps the game's own limits. It is meant for troubleshooting only.
@@ -200,9 +200,9 @@ Every Fidelity preset uses Ray spread 1.00, Brightness cap 128 and Specular occl
 | Preset | Smoothing | Water haze | Edge reach, top and bottom | Reflection angle | Steps | Hit refinement | Thickness | Far thickness | Jitter | Resolution | Smooth upscale | Softening |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Game | 0.70 | 1.00 | 0.70 | 35° | 128 | 0 | 2.0 | 0.018 | 1.50 | Half | 0 | 0 |
-| Fidelity I | 0.73 | 0 | 0.85 | 43° | 512 | 2 | 1.6 | 0.010 | 1.25 | Three quarters | 0.33 | 0.17 |
-| Fidelity II | 0.77 | 0 | 0.85 | 52° | 1024 | 3 | 1.3 | 0.010 | 1.00 | Three quarters | 0.67 | 0.33 |
-| Fidelity III | 0.80 | 0 | 0.85 | 60° | 4096 | 4 | 1.0 | 0.010 | 0.50 | Full | - | - |
+| Fidelity I | 0.70 | 0 | 0.85 | 43° | 512 | 2 | 1.6 | 0.010 | 1.25 | Three quarters | 0.33 | 0.17 |
+| Fidelity II | 0.70 | 0 | 0.85 | 52° | 1024 | 3 | 1.3 | 0.010 | 1.00 | Three quarters | 0.67 | 0.33 |
+| Fidelity III | 0.70 | 0 | 0.85 | 60° | 4096 | 4 | 1.0 | 0.010 | 0.50 | Full | - | - |
 
 Every Fidelity preset also uses Far reflection Ripples, Edge sharpness top and bottom 1.5, Noise spread 128,
 Skip empty steps, Fill misses 1.00 and Sharp in motion.
@@ -261,8 +261,8 @@ renders at a lower resolution and costs less.
 - **Screen-space reflections (Water)** took 0.10 to 0.19 ms at Game. The depth pyramid for Skip empty steps
   takes about 0.07 ms at full resolution. Fill misses adds 0.10 to 0.21 ms. The cost grows with the water on
   screen.
-- **Environment fallback** with past views at Fidelity III adds about 2 to 5 ms. It costs more the more the camera
-  has looked around.
+- **Environment fallback** with past views at Fidelity III added about 2 to 5 ms in 0.9.0. 0.9.1 does about half
+  that work. It costs more the more the camera has looked around.
 
 ## Good to know
 

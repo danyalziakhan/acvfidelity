@@ -25,6 +25,7 @@
 #include "ssr_angle.h"
 #include "lod_hook.h"
 #include "lod_lists.h"
+#include "lod_stream.h"
 #include "scene_inject.h"
 #include "scene_state.h"
 #include "ssil.h"
@@ -312,6 +313,29 @@ void load_settings()
     }
     load_values("AmbientOcclusion", AO_DEFS, &AO_PRESET_VALUES[0][0], AO_PARAMS, AO_DEFAULT_PRESET, g_ao);
     load_values("ScreenSpaceReflectionsWater", SSR_DEFS, &SSR_PRESET_VALUES[0][0], SSR_PARAMS, SSR_DEFAULT_PRESET, g_ssr);
+    // 0.9.0's Fidelity I-III water presets had Smoothing 0.73 / 0.77 / 0.80. 0.9.1 keeps the game's 0.70. An ini that
+    // holds one of those presets exactly moves to the same preset with the new value. Afterwards it matches, so this
+    // happens once.
+    {
+        const float old_smoothing[PRESETS] = {0.70f, 0.73f, 0.77f, 0.80f};
+        for (int p = 1; p < PRESETS; ++p)
+        {
+            bool same = g_ssr[SSR_SMOOTHING] == old_smoothing[p];
+            for (int i = 0; i < SSR_PARAMS && same; ++i)
+                if (i != SSR_SMOOTHING && !SSR_DEFS[i].advanced)
+                    same = g_ssr[i] == SSR_PRESET_VALUES[p][i];
+            if (!same)
+                continue;
+            g_ssr[SSR_SMOOTHING] = SSR_PRESET_VALUES[p][SSR_SMOOTHING];
+            for (int i = 0; i < SSR_PARAMS; ++i)
+                if (SSR_DEFS[i].advanced)
+                    g_ssr[i] = SSR_PRESET_VALUES[p][i];
+            save_value("ScreenSpaceReflectionsWater", SSR_DEFS[SSR_SMOOTHING], g_ssr[SSR_SMOOTHING]);
+            dd_log(reshade::log::level::info, "acvfidelity.ini: [ScreenSpaceReflectionsWater] moved to this version's "
+                                              "preset (Smoothing 0.70)");
+            break;
+        }
+    }
     load_values("ScreenSpaceReflectionsSurfaces", MAT_DEFS, &MAT_PRESET_VALUES[0][0], MAT_PARAMS, MAT_DEFAULT_PRESET,
                 g_mat);
     load_values("IndirectLighting", SSIL_DEFS, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS, SSIL_DEFAULT_PRESET, g_ssil);
@@ -1085,6 +1109,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         ssr2_register();
         ssil_register();
         sss_register();
+        // The instance stream only matters while the lists are raised (lod_lists.h).
+        if (config_float("LevelOfDetail", "RaiseLimits", 1.0f) != 0.0f)
+            lod_stream_register();
         scene_set(true);
         if (!g_enabled)
             apply_all();
@@ -1094,6 +1121,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         // Unloaded while the game keeps running. Give it its own factor back.
         lod_control_shutdown();
         lod_lists_remove();
+        // The vtable hook goes even at process exit: the hook's code leaves with this module.
+        if (config_float("LevelOfDetail", "RaiseLimits", 1.0f) != 0.0f)
+            lod_stream_unregister(reserved == nullptr);
         // At process exit the threads are already gone. Only a real unload shuts the modules down.
         if (reserved == nullptr)
         {

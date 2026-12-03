@@ -1322,8 +1322,8 @@ const param_def SSR_DEFS[SSR_PARAMS] = {
      0, 0, 2, "%.0f", true, false, false},
 };
 
-// The presets change only tested values. Smoothing rises a little per preset. More steps give sharper thin
-// reflections. Thickness is counted in steps, so it is already tighter with more steps. It falls from the game's 2.0
+// The presets change only tested values. Smoothing stays at the game's 0.70 (higher looked less real and showed the
+// fallback seam more). More steps give sharper thin reflections. Thickness is counted in steps, so it is already tighter with more steps. It falls from the game's 2.0
 // to 1.0. Below 1.0 a surface crossed between two steps can be missed. Jitter falls as the steps rise. Edge reach top
 // and bottom 0.85 with sharpness 1.5 in every Fidelity preset: a wide crossfade into the environment fallback instead
 // of a cut at the screen edge. Far thickness 0.010 finds far reflections instead of the plain
@@ -1335,11 +1335,11 @@ const param_def SSR_DEFS[SSR_PARAMS] = {
 const float SSR_PRESET_VALUES[PRESETS][SSR_PARAMS] = {
     {0.70f, 2, 1.6f, 128, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.0175f, 1.5f, 0.1f, 0.0125f, 0.70f, 0.95f, 20,
      3.3333f, 1, 64, 0, 0, 0, 1, 35, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0},
-    {0.73f, 1.6f, 1.6f, 512, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 1.25f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
+    {0.70f, 1.6f, 1.6f, 512, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 1.25f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
      1.5f, 1, 128, 0.17f, 2, 0.33f, 1, 43, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1},
-    {0.77f, 1.3f, 1.6f, 1024, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 1.0f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
+    {0.70f, 1.3f, 1.6f, 1024, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 1.0f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
      1.5f, 1, 128, 0.33f, 3, 0.67f, 1, 52, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1},
-    {0.80f, 1, 1.6f, 4096, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 0.5f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
+    {0.70f, 1, 1.6f, 4096, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 0.5f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
      1.5f, 1, 128, 0.5f, 4, 1.0f, 1, 60, 2, 1, 1, 1, 1, 0, 0, 0, 2, 1},
 };
 

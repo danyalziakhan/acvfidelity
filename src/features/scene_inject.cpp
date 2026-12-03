@@ -13,6 +13,7 @@
 #include "light.h"
 #include "light_patch.h"
 #include "log.h"
+#include "retire.h"
 #include "ssr.h"
 
 #include "CSCapture.h"
@@ -50,6 +51,7 @@ namespace scene
 {
 namespace
 {
+
 // Our shader-visible heap, used in SLICES frame slices round robin. The GPU is never more than a few frames behind,
 // so a slice is free again when its turn comes.
 const uint32_t OUR_SIZE = 32768, SLICES = 4, SLICE = OUR_SIZE / SLICES;
@@ -428,6 +430,10 @@ struct __declspec(uuid("8e0f3c52-17a4-4d6b-9b2e-5c1d7a90e3f4")) list_state
 };
 std::atomic<int> g_lists_on_ours{0}; // lists with our heap set: the restore checks skip the lookup when 0
 
+// Our textures replaced at a new size or format, released once the GPU is done with them (retire.h). Every record of
+// our passes ends with its marker.
+retire_list g_retire;
+
 list_state &state_of(command_list *cmd)
 {
     if (list_state *s = cmd->get_private_data<list_state>())
@@ -672,9 +678,8 @@ bool make_texture(texture &t, DXGI_FORMAT format, uint32_t width, uint32_t heigh
         return false;
     if (t.res != nullptr)
     {
-        // Lists recorded earlier may still use it, so it is kept until the device goes.
-        static std::vector<ID3D12Resource *> old;
-        old.push_back(t.res);
+        // Lists recorded earlier may still use it: released once the GPU is done with them.
+        g_retire.retire(t.res, g_present.load());
         t.res = nullptr;
     }
     D3D12_HEAP_PROPERTIES heap = {};
@@ -989,6 +994,20 @@ bool make_objects()
     char text[160];
     snprintf(text, sizeof(text), "our shader-visible heap of %u descriptors is made (%u a frame)", OUR_SIZE, SLICE);
     log_once(text, false);
+    if (!g_retire.init(g_native))
+        log_once("the completion marker could not be made. Replaced textures are kept until the game ends", false);
+    // Every pipeline of this file now, once, instead of in the frame that first needs it (a switch to Fidelity III
+    // made the past views' three on its first water frame, on the render thread). A failure turns the hook off, as
+    // it would have at first use.
+    const std::pair<const void *, size_t> shaders[] = {
+        {CSSetup, sizeof(CSSetup)},         {CSPrepare, sizeof(CSPrepare)},       {CSDepthHalf, sizeof(CSDepthHalf)},
+        {CSPyramidDown, sizeof(CSPyramidDown)}, {CSCapture, sizeof(CSCapture)},   {CSCaptureDown, sizeof(CSCaptureDown)},
+        {CSTemporal, sizeof(CSTemporal)},   {CSWaterHiZ0, sizeof(CSWaterHiZ0)},   {CSWaterHiZDown, sizeof(CSWaterHiZDown)},
+        {CSEnvGather, sizeof(CSEnvGather)}, {CSRayInfo, sizeof(CSRayInfo)},       {CSEnvFill, sizeof(CSEnvFill)},
+        {CSMVDecide, sizeof(CSMVDecide)},   {CSMVCapture, sizeof(CSMVCapture)},   {CSMVFill, sizeof(CSMVFill)}};
+    for (const auto &s : shaders)
+        if (pipeline(s.first, s.second) == nullptr)
+            return false;
     return true;
 }
 
@@ -1265,6 +1284,7 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
     end_batch(list);
     if (!back.empty())
         list->ResourceBarrier(UINT(back.size()), back.data());
+    g_retire.mark(list, g_present.load());
     restore(cmd, list, ls.current, false);
     g_first = false;
     ++g_runs;
@@ -1343,6 +1363,7 @@ void capture(command_list *cmd, list_state &ls)
         mh = nh;
     }
     end_batch(list);
+    g_retire.mark(list, g_present.load());
     g_inputs[INPUT_DEPTH] = saved;
     if (move)
     {
@@ -1830,6 +1851,7 @@ const char *wpyr_bind(command_list *cmd, list_state &ls)
         mh = nh;
     }
     end_batch(list);
+    g_retire.mark(list, g_present.load());
     g_inputs[INPUT_DEPTH] = saved;
     if (move)
     {
@@ -1904,8 +1926,8 @@ const float MV_ANGLE = 10.0f * 0.0174532925f, MV_DIST = 1.0f; // a view joins wh
 const float MV_RATIO = 1.5f;       // views whose color scale differs by more (ratio) are dropped
 const float MV_CLEAR = 25.0f;      // meters from the newest view that clear the ring (teleport, load, cut)
 const float MV_CUT = 5.0f;         // a camera move since the previous traced frame (consecutive) that counts as a cut
-const uint32_t MV_STEPS = 96;      // march steps per missed texel: a quarter linear to 2 m, the rest log
-const float MV_VIEWS = 3.0f;       // the most views tested a texel (those facing the ray best)
+const uint32_t MV_STEPS = 64;      // march steps per missed texel: a quarter linear to 2 m, the rest log
+const float MV_VIEWS = 1.0f;       // the most views tested a texel (the one that sees most of the ray)
 const float MV_THICK = 0.3f, MV_THICK_PER = 0.03f; // accepted depth behind a stored surface: m + share of its distance
 const float MV_AGE_FULL = 30.0f, MV_AGE_FADE = 60.0f; // seconds at full weight, then the fade to 0
 const uint32_t MV_TILE = 16;       // wmv.hlsl MV_TILE: the tile minimums' size and the capture's group
@@ -2011,9 +2033,8 @@ bool wenv_copy_texture(texture &t, ID3D12Resource *src, DXGI_FORMAT view)
         const D3D12_RESOURCE_DESC o = t.res->GetDesc();
         if (o.Format == d.Format && o.Width == d.Width && o.Height == d.Height && t.format == view)
             return true;
-        // Lists recorded earlier may still use it, so it is kept until the device goes.
-        static std::vector<ID3D12Resource *> old;
-        old.push_back(t.res);
+        // Lists recorded earlier may still use it: released once the GPU is done with them.
+        g_retire.retire(t.res, g_present.load());
         t.res = nullptr;
     }
     d.Alignment = 0;
@@ -2318,6 +2339,7 @@ const char *wenv_bind(command_list *cmd, list_state &ls)
         g_inputs[slots[i]] = saved[i];
     if (!rback.empty())
         list->ResourceBarrier(UINT(rback.size()), rback.data());
+    g_retire.mark(list, g_present.load());
     // The game's compute state and the graphics pipeline its bind set (wpyr_draw swaps in the pyramid copy).
     restore(cmd, list, ls.wpyr_plain, false);
     if (!ok)
@@ -2554,6 +2576,7 @@ const char *wenv_fill(command_list *cmd, list_state &ls)
                            {view::of(g_wenv_mv, 0)}, m, (w + 7) / 8, (h + 7) / 8);
     }
     end_batch(list);
+    g_retire.mark(list, g_present.load());
     g_inputs[INPUT_DEPTH] = saved;
     if (move)
     {
@@ -2825,7 +2848,9 @@ void unregister_events()
 void present()
 {
     g_used = 0;
-    g_present.fetch_add(1);
+    const uint64_t now = g_present.fetch_add(1) + 1;
+    if (!g_broken)
+        g_retire.release(now);
 }
 
 void enable(bool on)

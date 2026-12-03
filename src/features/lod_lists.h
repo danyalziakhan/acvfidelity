@@ -60,3 +60,9 @@ void lod_lists_remove();
 uint32_t lod_lists_capacity_for(float max_detail, float max_category);
 // Once a frame. Switches the per-frame calls to the raised capacity once the constructor's lists hold it.
 void lod_lists_frame();
+
+// The record consumers' instance stream view at a consumer draw (lod_stream.cpp, any thread): SizeInBytes and
+// stride as IASetVertexBuffers set them. The pass capacity follows the smallest (lod_stream_core.h).
+void lod_lists_stream_view(uint64_t size_bytes, uint32_t stride);
+// False while the pass capacity waits for the stream: detail stays at the game's until then.
+bool lod_lists_pass_ready();
