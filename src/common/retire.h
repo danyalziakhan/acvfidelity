@@ -8,6 +8,9 @@
 // word. MARKER_OUT writes after every earlier command of that list, and the game's lists run in order on its queue.
 // Nothing is released before a marker lands. Without ID3D12GraphicsCommandList2 or the readback word nothing ever is
 // (as before: kept until the device goes). Tested on WARP.
+//
+// signal() at each present puts a fence of the frame count + 1 on the present queue, after every list of that frame.
+// It counts as that frame's marker, so textures dropped while none of our passes record are still released.
 
 #include <d3d12.h>
 
@@ -45,7 +48,16 @@ public:
             return false;
         }
         m_word = static_cast<volatile uint32_t *>(p);
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence))))
+            m_fence = nullptr;
         return true;
+    }
+
+    // At a present of frame `frame` (presents so far), on the queue that presents.
+    void signal(ID3D12CommandQueue *queue, uint64_t frame)
+    {
+        if (m_fence != nullptr && queue != nullptr)
+            queue->Signal(m_fence, frame + 1);
     }
 
     // At the end of a record of our passes on `list`, recorded during frame `frame` (presents so far).
@@ -75,7 +87,7 @@ public:
     // before its release (for a ledger), when given.
     uint32_t release(uint64_t now, void (*before)(ID3D12Resource *) = nullptr)
     {
-        const uint64_t done = m_word != nullptr ? uint64_t(*m_word) : 0; // frame + 1 of the newest finished marker
+        const uint64_t done = this->done(); // frame + 1 of the newest finished marker
         if (done == 0)
             return 0;
         std::lock_guard lock(m_lock);
@@ -98,10 +110,12 @@ public:
         return n;
     }
 
-    // The newest finished marker (frame + 1), 0 before the first.
-    uint32_t done() const
+    // The newest finished marker or fence (frame + 1), 0 before the first.
+    uint64_t done() const
     {
-        return m_word != nullptr ? *m_word : 0;
+        const uint64_t word = m_word != nullptr ? uint64_t(*m_word) : 0;
+        const uint64_t fence = m_fence != nullptr ? m_fence->GetCompletedValue() : 0;
+        return fence == UINT64_MAX ? word : (word > fence ? word : fence); // UINT64_MAX: device removed
     }
     size_t held()
     {
@@ -117,6 +131,7 @@ private:
     };
     ID3D12Resource *m_buffer = nullptr;
     volatile uint32_t *m_word = nullptr;
+    ID3D12Fence *m_fence = nullptr;
     std::mutex m_lock;
     std::vector<entry> m_list;
 };

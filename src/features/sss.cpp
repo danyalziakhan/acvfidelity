@@ -196,6 +196,15 @@ void turn(bool on)
     dd_log(reshade::log::level::info, on ? "Screen-space shadows: on" : "Screen-space shadows: off");
 }
 
+// Textures of a pass that has been off a while go (scene::drop_texture). They hold no history.
+scene::idle_count g_idle_all;
+void idle(uint64_t)
+{
+    if (g_idle_all.step(!g_on))
+        for (scene::texture *t : {&g_list, &g_contact, &g_occlusion})
+            scene::drop_texture(*t);
+}
+
 bool wanted()
 {
     return g_fault.load() == 0 && (v(SSS_CONTACT) > 0.0f || v(SSS_DISTANT) > 0.0f);
@@ -232,6 +241,7 @@ void sss_start()
 void sss_register()
 {
     scene::add_pass(pass);
+    scene::add_idle(idle);
 }
 
 void sss_present()

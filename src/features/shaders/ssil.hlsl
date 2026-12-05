@@ -25,7 +25,7 @@
 // t0 linear depth (mip 0 full, 1 half), t1 normals (full), t2 capture (last frame, exposed, mips), t3 the shared
 // motion (full), t7 camera. u0: rgb S, a V.
 // P0.xy trace size, P0.zw full size. P1: x radius (m), y thickness (m), z falloff start (share of the radius),
-// w step spread. P2: x frame, y flags, z 0, w slices | steps << 16 | depth mip << 24. P3: x luminance cap (exposed units), y back-face band, z max radius in full-resolution pixels,
+// w step spread. P2: x frame, y flags, z foliage share (float bits, 0 off; albedo at t5), w slices | steps << 16 | depth mip << 24. P3: x luminance cap (exposed units), y back-face band, z max radius in full-resolution pixels,
 // w the AO section's Bitmask thickness per distance k.
 // Thickness per distance: a sample counts as at most k |d| deep, min(T, k |d|), as in the AO (0 off).
 // The AO's Far occluder fade is not used here. It takes bounce light away and cuts no darkening.
@@ -37,6 +37,10 @@ Texture2D<float4> Capture : register(t2);
 Texture2D<float2> Motion : register(t3);
 StructuredBuffer<float4> Cam : register(t7);
 RWTexture2D<float4> Out : register(u0);
+// Foliage thickness: the G-buffer's albedo. Its id (w x 255) 1 is grass, bushes and leaves. Such a sample counts as
+// P2.z of the thickness. Only samples that would mark new sectors need the class: a thinner sample marks part of the
+// same ones.
+Texture2D<float4> TraceAlbedo : register(t5);
 
 // The share of the slice's cosine-weighted measure from the hemisphere's edge n - pi/2 up to angle a (from V, signed:
 // + toward the slice direction), times W = cos n + n sin n.
@@ -102,6 +106,7 @@ void SSILTrace(uint3 id : SV_DispatchThreadID)
     const float exposure_ratio = Cam[CAM_INFO].w;
     const bool cut = Cam[CAM_INFO].y > 0.5;
     const float per_dist = P3.w;
+    const float leaf_k = P2.z != 0u ? asfloat(P2.z) : 1.0;
 
     float vis = 0.0, wsum = 0.0, known = 0.0, unknown = 0.0;
     float3 light = 0.0;
@@ -166,8 +171,22 @@ void SSILTrace(uint3 id : SV_DispatchThreadID)
                     float hi = clamp(max(a0, a1), na - PI * 0.5, na + PI * 0.5);
                     const float ulo = (measure(lo, na, cn, sn) - m0) * inv_open;
                     const float uhi = (measure(hi, na, cn, sn) - m0) * inv_open;
-                    const uint bits = sectors(ulo, uhi, j);
-                    const uint fresh = bits & ~mask;
+                    uint bits = sectors(ulo, uhi, j);
+                    uint fresh = bits & ~mask;
+                    [branch] if (leaf_k < 1.0 && fresh != 0u)
+                    {
+                        [branch] if ((uint)round(TraceAlbedo.Load(int3(sf, 0)).w * 255.0) == 1u)
+                        {
+                            const float tl = th * leaf_k;
+                            const float lbl = sqrt(max(len * len - 2.0 * tl * e1 + tl * tl, 1e-8));
+                            const float a1l = sg * acos(clamp((e1 - tl) / lbl - fall, -1.0, 1.0));
+                            const float lol = clamp(min(a0, a1l), na - PI * 0.5, na + PI * 0.5);
+                            const float hil = clamp(max(a0, a1l), na - PI * 0.5, na + PI * 0.5);
+                            bits = sectors((measure(lol, na, cn, sn) - m0) * inv_open,
+                                           (measure(hil, na, cn, sn) - m0) * inv_open, j);
+                            fresh = bits & ~mask;
+                        }
+                    }
                     if (fresh == 0u)
                         continue;
                     mask |= bits;

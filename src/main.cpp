@@ -32,6 +32,7 @@
 #include "sss.h"
 #include "ssr.h"
 #include "ssr2.h"
+#include "vram.h"
 
 #include <algorithm>
 #include <random>
@@ -276,9 +277,77 @@ void load_settings()
             config_set("LevelOfDetail", "SeparateObjectMemory", 1);
         }
     }
+    {
+        std::vector<std::pair<std::string, std::string>> lines;
+        bool there = false;
+        if (config_section("AmbientOcclusion", lines))
+        {
+            for (const auto &line : lines)
+                there |= _stricmp(line.first.c_str(), AO_DEFS[AO_FOLIAGE].key) == 0;
+            // 0.9.1 had no Foliage thickness and other values for these three. A section that holds one of 0.9.1's
+            // presets exactly moves to the same preset of this version. Any other section is reset to Fidelity II
+            // below, as for any missing key.
+            const int changed[3] = {AO_SKY_NIGHT, AO_BOUNCE, AO_THICK_PER_DIST};
+            const float old_values[PRESETS][3] = {{1, 1, 0}, {1, 1.12f, 0.95f}, {1, 1.17f, 0.85f}, {1, 1.20f, 0.75f}};
+            for (int p = 0; p < PRESETS && !there; ++p)
+            {
+                bool same = true;
+                for (int i = 0; i < AO_PARAMS && same; ++i)
+                {
+                    if (i == AO_FOLIAGE || AO_DEFS[i].advanced)
+                        continue;
+                    float v = AO_PRESET_VALUES[p][i];
+                    for (int c = 0; c < 3; ++c)
+                        if (changed[c] == i)
+                            v = old_values[p][c];
+                    same = std::fabs(config_float("AmbientOcclusion", AO_DEFS[i].key, NAN) - v) < 1e-4f;
+                }
+                if (same)
+                {
+                    save_value("AmbientOcclusion", AO_DEFS[AO_FOLIAGE], AO_PRESET_VALUES[p][AO_FOLIAGE]);
+                    for (int c = 0; c < 3; ++c)
+                        save_value("AmbientOcclusion", AO_DEFS[changed[c]], AO_PRESET_VALUES[p][changed[c]]);
+                    dd_log(reshade::log::level::info, "acvfidelity.ini: [AmbientOcclusion] moved to this version's preset");
+                    there = true;
+                }
+            }
+        }
+    }
     check_section("AmbientOcclusion", keys_of(AO_DEFS, AO_PARAMS), {}, [] {
         write_preset("AmbientOcclusion", AO_DEFS, &AO_PRESET_VALUES[0][0], AO_PARAMS, AO_DEFAULT_PRESET);
     });
+    // 0.9.1 hid Max radius (256 px in every preset). A section that holds one of 0.9.1's presets exactly gets the
+    // key and stays that preset. Any other section is reset to Fidelity II below, as for any missing key.
+    {
+        std::vector<std::pair<std::string, std::string>> lines;
+        if (config_section("IndirectLighting", lines))
+        {
+            bool there = false;
+            for (const auto &line : lines)
+                there |= _stricmp(line.first.c_str(), SSIL_DEFS[SSIL_MAX_PIXELS].key) == 0;
+            for (int p = 0; p < PRESETS && !there; ++p)
+            {
+                bool same = true;
+                for (int i = 0; i < SSIL_PARAMS && same; ++i)
+                {
+                    if (i == SSIL_MAX_PIXELS || SSIL_DEFS[i].advanced)
+                        continue;
+                    const char *value = nullptr;
+                    for (const auto &line : lines)
+                        if (_stricmp(line.first.c_str(), SSIL_DEFS[i].key) == 0)
+                            value = line.second.c_str();
+                    char *end = nullptr;
+                    same = value != nullptr && std::fabs(strtod(value, &end) - SSIL_PRESET_VALUES[p][i]) < 1e-3;
+                }
+                if (same)
+                {
+                    save_value("IndirectLighting", SSIL_DEFS[SSIL_MAX_PIXELS], SSIL_PRESET_VALUES[p][SSIL_MAX_PIXELS]);
+                    dd_log(reshade::log::level::info, "acvfidelity.ini: [IndirectLighting] Max radius added (256 px)");
+                    there = true;
+                }
+            }
+        }
+    }
     check_section("IndirectLighting", keys_of(SSIL_DEFS, SSIL_PARAMS), {}, [] {
         write_preset("IndirectLighting", SSIL_DEFS, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS, SSIL_DEFAULT_PRESET);
     });
@@ -353,6 +422,7 @@ void scene_set(bool enabled)
     ao.thickness = g_ao[AO_THICKNESS];
     ao.per_distance = g_ao[AO_THICK_PER_DIST];
     ao.min_visibility = g_ao[AO_MIN_VISIBILITY];
+    ao.foliage = g_ao[AO_FOLIAGE];
     ssil_set(enabled && g_ao[AO_METHOD] >= 0.5f ? g_ssil : SSIL_PRESET_VALUES[0], ao);
     // Specular occlusion comes from the indirect lighting's bitmask and rides on the Surfaces' edit of the lighting.
     ssil_set_spec(ssil_on && g_mat[MAT_STRENGTH] > 0.0f ? g_mat[MAT_SPEC_OCC] : 0.0f);
@@ -586,6 +656,7 @@ void on_present(effect_runtime *runtime)
         set_enabled(!g_enabled, "the toggle key");
     }
     diagnostics_present(runtime->get_command_queue());
+    vram_frame(reinterpret_cast<ID3D12Device *>(runtime->get_device()->get_native()));
     lod_lists_frame();
     lod_control_frame();
     lod_fade_frame();
@@ -931,6 +1002,13 @@ void draw_status()
         warning = true, text = "Ambient occlusion not active yet.";
     else if (!ssr_ready())
         warning = true, text = "Reflections not active yet.";
+    else if (vram_share() >= 0.95f)
+    {
+        char share[96];
+        snprintf(share, sizeof(share), "Video memory %.0f%% full. Lower the Level of detail distances if it stutters.",
+                 100.0 * vram_share());
+        warning = true, text = share;
+    }
     else if (lod_control_paused())
         text = "Loading: the game's own detail for a moment.";
     else if (lod_control_categories() && !lod_control_grass())

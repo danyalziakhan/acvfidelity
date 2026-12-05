@@ -9,9 +9,11 @@
 
 #include "scene_inject.h"
 #include "descriptors.h"
+#include "diagnostics.h"
 #include "scene_state.h"
 #include "light.h"
 #include "light_patch.h"
+#include "ao.h"
 #include "log.h"
 #include "retire.h"
 #include "ssr.h"
@@ -434,6 +436,54 @@ std::atomic<int> g_lists_on_ours{0}; // lists with our heap set: the restore che
 // our passes ends with its marker.
 retire_list g_retire;
 
+// Ledger of our textures and buffers, from creation to the release (retired ones count until then).
+std::mutex g_ledger_lock;
+std::unordered_map<ID3D12Resource *, uint64_t> g_ledger;
+uint64_t g_ledger_bytes = 0, g_ledger_logged = 0;
+std::vector<idle_fn> g_idle;
+
+// One line per texture made or released, only with the detailed log (Debug=1 under [Diagnostics]).
+void ledger_line(const char *what, ID3D12Resource *res, uint64_t bytes, uint64_t held)
+{
+    if (!diagnostics_on())
+        return;
+    const D3D12_RESOURCE_DESC d = res->GetDesc();
+    char text[200];
+    snprintf(text, sizeof(text), "scene hook ledger: %s %llux%u format %d, %.1f MB (held %.1f MB)", what,
+             static_cast<unsigned long long>(d.Width), d.Height, int(d.Format), bytes / 1048576.0, held / 1048576.0);
+    dd_log(reshade::log::level::info, text);
+}
+
+void ledger_add(ID3D12Resource *res)
+{
+    if (res == nullptr)
+        return;
+    const D3D12_RESOURCE_DESC d = res->GetDesc();
+    const uint64_t bytes = g_native->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+    uint64_t held;
+    {
+        std::lock_guard lock(g_ledger_lock);
+        g_ledger[res] = bytes;
+        held = g_ledger_bytes += bytes;
+    }
+    ledger_line("made", res, bytes, held);
+}
+
+void ledger_remove(ID3D12Resource *res)
+{
+    uint64_t bytes = 0, held;
+    {
+        std::lock_guard lock(g_ledger_lock);
+        const auto it = g_ledger.find(res);
+        if (it == g_ledger.end())
+            return;
+        bytes = it->second;
+        g_ledger.erase(it);
+        held = g_ledger_bytes -= bytes;
+    }
+    ledger_line("released", res, bytes, held);
+}
+
 list_state &state_of(command_list *cmd)
 {
     if (list_state *s = cmd->get_private_data<list_state>())
@@ -706,7 +756,22 @@ bool make_texture(texture &t, DXGI_FORMAT format, uint32_t width, uint32_t heigh
         g_broken = true;
         log_once("a texture of our passes could not be made. The hook is off");
     }
+    ledger_add(t.res);
     return true;
+}
+
+void drop_texture(texture &t)
+{
+    if (t.res == nullptr)
+        return;
+    // Its size and format stay, so a view of it is a typed null view until make_texture makes it again.
+    g_retire.retire(t.res, g_present.load());
+    t.res = nullptr;
+}
+
+void add_idle(idle_fn fn)
+{
+    g_idle.push_back(fn);
 }
 
 ID3D12PipelineState *pipeline(const void *code, size_t size)
@@ -1019,6 +1084,49 @@ struct readable_input
 };
 
 // Runs the shared passes and every registered pass once a frame at a scene-lighting draw. False when nothing ran.
+// ---------------------------------------------------------------- foliage thickness (ao.cpp), part 1
+// The G-buffer's albedo as the lighting read it, kept for the AO pass of the next frame: the AO runs before the
+// lighting, so this frame's descriptor is not known there yet. The descriptor is copied into a CPU-only heap of ours
+// and its texture is held (AddRef) while that descriptor names it. A texture the game replaced is let go some frames
+// later. Under g_record_lock.
+ID3D12DescriptorHeap *g_fl_cpu = nullptr;
+ID3D12Resource *g_fl_res = nullptr;
+std::vector<std::pair<ID3D12Resource *, uint64_t>> g_fl_release; // released at that present count
+uint64_t g_fl_taken = 0;                                         // present count + 1 of the last take, 0 never
+uint32_t g_fl_width = 0, g_fl_height = 0;
+const uint64_t FL_RELEASE_FRAMES = 8;
+
+void fl_take(D3D12_CPU_DESCRIPTOR_HANDLE source, ID3D12Resource *res)
+{
+    if (!ao_foliage_wanted() || res == nullptr)
+        return;
+    if (g_fl_cpu == nullptr)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC d = {};
+        d.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        d.NumDescriptors = 1;
+        if (FAILED(g_native->CreateDescriptorHeap(&d, IID_PPV_ARGS(&g_fl_cpu))))
+        {
+            g_fl_cpu = nullptr;
+            log_once("foliage thickness: our CPU heap could not be made");
+            return;
+        }
+    }
+    g_native->CopyDescriptorsSimple(1, g_fl_cpu->GetCPUDescriptorHandleForHeapStart(), source,
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (g_fl_res != res)
+    {
+        res->AddRef();
+        if (g_fl_res != nullptr)
+            g_fl_release.push_back({g_fl_res, g_present.load() + FL_RELEASE_FRAMES});
+        g_fl_res = res;
+    }
+    const D3D12_RESOURCE_DESC d = res->GetDesc();
+    g_fl_width = uint32_t(d.Width);
+    g_fl_height = d.Height;
+    g_fl_taken = g_present.load() + 1;
+}
+
 bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root, const lighting_layout &l)
 {
     auto *list = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
@@ -1100,6 +1208,7 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
             {
                 albedo_w = uint32_t(d.Width);
                 albedo_h = d.Height;
+                fl_take(g_inputs[i].source, res);
             }
             uint32_t state = 0;
             if (ls.state_of(reinterpret_cast<uint64_t>(res), state))
@@ -1898,7 +2007,7 @@ texture g_wenv_map[2], g_wenv_dist[2], g_wenv_state[2], g_wenv_ray, g_wenv_rayi,
 texture g_wenv_colour; // our copy of the trace's o0 for the resolve, filled where the map applies
 int g_wenv_cur = 0;
 uint64_t g_wenv_frame = 0, g_wenv_gather_frame = 0, g_wenv_gathers = 0; // present count + 1 of the last pass / gather
-std::atomic<float> g_wenv_strength{0.0f}, g_wenv_smoothing{0.7f};
+std::atomic<float> g_wenv_strength{0.0f}, g_wenv_smoothing{-1.0f}, g_wenv_dsmooth{-1.0f}, g_wenv_detail{0.01f};
 std::atomic<bool> g_wenv_views{false}; // the past views too (Environment fallback 2)
 // The map is centered at an anchor and ages by time. 4096 x 512 with the rows warped toward 10 degrees of latitude
 // (strength 8). Most texels sit near the horizon, where water reflections look.
@@ -2053,6 +2162,7 @@ bool wenv_copy_texture(texture &t, ID3D12Resource *src, DXGI_FORMAT view)
         t.res = nullptr;
         return false;
     }
+    ledger_add(t.res);
     return true;
 }
 
@@ -2078,6 +2188,7 @@ bool make_wenv_rows()
     if (FAILED(g_native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, g_wenv_rows.state, nullptr,
                                                  IID_PPV_ARGS(&g_wenv_rows.res))))
         g_wenv_rows.res = nullptr;
+    ledger_add(g_wenv_rows.res);
     return g_wenv_rows.res != nullptr;
 }
 
@@ -2240,9 +2351,11 @@ const char *wenv_bind(command_list *cmd, list_state &ls)
     }
     if (ok)
     {
-        const float smoothing = g_wenv_smoothing.load();
+        const float smoothing = g_wenv_smoothing.load(), ds = g_wenv_dsmooth.load(), detail = g_wenv_detail.load();
         uint32_t c[16] = {w, h};
         memcpy(&c[4], &smoothing, 4);
+        memcpy(&c[5], &ds, 4);
+        memcpy(&c[6], &detail, 4);
         ok = dispatch(f, pipeline(CSRayInfo, sizeof(CSRayInfo)),
                       {view::from(INPUT_MATERIAL), view::from(INPUT_ALBEDO), view::of(g_wenv_rows), view::from(INPUT_AO)},
                       {view::of(g_wenv_ray, 0), view::of(g_wenv_rayi, 0)}, c, (w + 7) / 8, (h + 7) / 8);
@@ -2662,11 +2775,14 @@ bool on_draw_indexed(command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, u
     return on_draw(cmd, 0, 0, 0, 0);
 }
 
+void ao_foliage(command_list *cmd);
+
 bool on_indirect(command_list *cmd, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
 {
     if (type == indirect_command::dispatch)
     {
         game_work(cmd);
+        ao_foliage(cmd);
         return false;
     }
     return on_draw(cmd, 0, 0, 0, 0);
@@ -2709,11 +2825,169 @@ void find_motion(command_list *cmd)
     g_motion_seen = g_present.load();
 }
 
+// ---------------------------------------------------------------- foliage thickness (ao.cpp), part 2
+// The AO pass's space-4 t1 (normals), t2 and t3 and its tables. t2 gets the albedo; t3 keeps the game's slot (the
+// copy declares it but never reads it). Under g_analysis_lock.
+struct fl_layout
+{
+    const char *why = nullptr; // nullptr: usable
+    where normal, t2;
+    std::vector<table_param> tables;
+};
+std::unordered_map<uint64_t, fl_layout> g_fl_layouts;
+
+fl_layout fl_analyse(uint64_t layout)
+{
+    {
+        std::lock_guard lock(g_analysis_lock);
+        const auto it = g_fl_layouts.find(layout);
+        if (it != g_fl_layouts.end())
+            return it->second;
+    }
+    fl_layout l;
+    std::vector<param_rec> params;
+    {
+        std::shared_lock lock(g_layouts_lock);
+        const auto it = g_layouts.find(layout);
+        if (it != g_layouts.end())
+            params = it->second;
+    }
+    l.normal = find_srv(params, 4, 1);
+    l.t2 = find_srv(params, 4, 2);
+    bool unbounded = false, mixed = false;
+    uint32_t size = 0;
+    for (size_t i = 0; i < params.size(); ++i)
+    {
+        const param_rec &p = params[i];
+        if (!p.table)
+            continue;
+        table_param tp;
+        tp.param = uint32_t(i);
+        int samplers = 0;
+        for (const range_rec &r : p.ranges)
+        {
+            if (r.count == UINT32_MAX)
+                unbounded = true;
+            else
+                tp.size = std::max(tp.size, r.offset + r.count);
+            samplers += r.type == descriptor_type::sampler;
+        }
+        tp.sampler = samplers != 0;
+        mixed |= samplers != 0 && size_t(samplers) != p.ranges.size();
+        if (!tp.sampler)
+            size += tp.size;
+        l.tables.push_back(tp);
+    }
+    if (params.empty())
+        l.why = "the AO pass's root signature was not seen";
+    else if (!l.t2.table || !l.normal.table)
+        l.why = "the AO pass has no space-4 t1 and t2 in descriptor tables";
+    else if (unbounded || mixed)
+        l.why = "a table of the AO pass is unbounded or mixes samplers with views";
+    else if (size > 2048)
+        l.why = "the AO pass's tables are too large to copy";
+    std::lock_guard lock(g_analysis_lock);
+    g_fl_layouts[layout] = l;
+    return l;
+}
+
+// The foliage copy bound with our tables, or why not (the caller then binds the plain copy). Under g_record_lock.
+const char *fl_bind(command_list *cmd, const scene_state::root_state &root, uint64_t foliage)
+{
+    if (g_heap == nullptr || g_fl_cpu == nullptr || g_fl_res == nullptr)
+        return "the G-buffer albedo was not taken from the lighting yet";
+    if (g_present.load() + 1 - g_fl_taken > 2)
+        return "the G-buffer albedo was not seen at the lighting in the last two frames";
+    const fl_layout l = fl_analyse(root.layout);
+    if (l.why != nullptr)
+        return l.why;
+    // The AO's normals are the G-buffer's: a size that differs from the albedo held means a resize since.
+    if (uint32_t(l.normal.param) >= root.param_count || root.params[l.normal.param].kind != scene_state::root_kind::table)
+        return "the AO pass's normal table is not set";
+    {
+        descriptor_heap heap = {0};
+        uint32_t base = 0;
+        g_device->get_descriptor_heap_offset({root.params[l.normal.param].table}, 0, 0, &heap, &base);
+        ID3D12Resource *n = resource_of_slot(heap, base + l.normal.offset);
+        if (n == nullptr)
+            return "the AO pass's normals are not known to the descriptor tracker";
+        const D3D12_RESOURCE_DESC d = n->GetDesc();
+        if (uint32_t(d.Width) != g_fl_width || d.Height != g_fl_height)
+            return "the AO pass's normals and the G-buffer albedo differ in size";
+    }
+    list_state &ls = state_of(cmd);
+    {
+        uint32_t state = 0;
+        if (ls.state_of(reinterpret_cast<uint64_t>(g_fl_res), state) &&
+            (state & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                      D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_DEPTH_WRITE)) != 0)
+            return "the G-buffer albedo is in a write state at the AO pass";
+    }
+    std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> handles(l.tables.size());
+    const D3D12_CPU_DESCRIPTOR_HANDLE ours_cpu = g_fl_cpu->GetCPUDescriptorHandleForHeapStart();
+    for (size_t k = 0; k < l.tables.size(); ++k)
+    {
+        const table_param &t = l.tables[k];
+        if (t.param >= root.param_count || root.params[t.param].kind != scene_state::root_kind::table)
+            return "a table of the AO pass is not set at its dispatch";
+        const uint64_t game = root.params[t.param].table;
+        handles[k] = {game};
+        if (t.sampler)
+            continue;
+        span copy;
+        if (!allocate(t.size, copy))
+            return "our heap's slice for this frame is full";
+        descriptor_heap heap = {0};
+        uint32_t base = 0;
+        g_device->get_descriptor_heap_offset({game}, 0, 0, &heap, &base);
+        for (uint32_t slot = 0; slot < t.size; ++slot)
+        {
+            const bool two = long(t.param) == l.t2.param && slot == l.t2.offset;
+            g_native->CopyDescriptorsSimple(1, copy.cpu_at(slot), two ? ours_cpu : game_slot(heap, base + slot),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        handles[k] = copy.gpu;
+    }
+    if (!ls.ours_bound)
+        learn_game_heaps(cmd, ls);
+    if (ls.game_heap_count == 0 || ls.game_heaps[0]->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        return "the game's view heap is not known at the AO pass";
+    auto *list = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
+    use_our_heap(list, ls);
+    for (size_t k = 0; k < l.tables.size(); ++k)
+        list->SetComputeRootDescriptorTable(l.tables[k].param, handles[k]);
+    list->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(foliage));
+    return nullptr;
+}
+
+// At every dispatch (after the game's heaps are back): the game's AO pipeline with a foliage copy gets it, with our
+// tables, or the plain copy again (the foliage copy may still be set from an earlier dispatch on this list).
+void ao_foliage(command_list *cmd)
+{
+    if ((g_users.load(std::memory_order_relaxed) & (1u << USER_AO)) == 0 || g_broken)
+        return;
+    const scene_state::root_state *root = scene_state::root_of(cmd, true);
+    if (root == nullptr || root->pipeline == 0 || root->layout == 0)
+        return;
+    uint64_t plain = 0;
+    const uint64_t foliage = ao_foliage_copy(root->pipeline, &plain);
+    if (foliage == 0)
+        return;
+    std::lock_guard lock(g_record_lock);
+    const char *why = fl_bind(cmd, *root, foliage);
+    if (why == nullptr)
+        return;
+    log_once((std::string("foliage thickness: the AO pass keeps the full thickness this time: ") + why).c_str(), false);
+    reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native())
+        ->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(plain));
+}
+
 bool on_dispatch(command_list *cmd, uint32_t, uint32_t, uint32_t)
 {
     if (g_on.load(std::memory_order_relaxed))
         find_motion(cmd);
     game_work(cmd);
+    ao_foliage(cmd);
     return false;
 }
 
@@ -2794,6 +3068,43 @@ void on_reset(command_list *cmd)
     }
 }
 
+// After the frame's lists, before ReShade's present work: the frame's fence (retire.h), while anything waits.
+void on_queue_present(command_queue *queue, swapchain *, const rect *, const rect *, uint32_t, const rect *)
+{
+    if (!g_broken && queue != nullptr && g_retire.held() != 0)
+        g_retire.signal(reinterpret_cast<ID3D12CommandQueue *>(queue->get_native()), g_present.load());
+}
+
+// Off for DROP_AFTER presents in a row, only textures no frame reads before it writes them again (scene_inject.h
+// drop_texture). The capture, the environment maps, their state and rows, and the past views keep content across an
+// off period and stay.
+idle_count g_shared_idle;
+void shared_idle(uint64_t)
+{
+    // The hook comes back with g_first (enable_for): history reads are skipped, the rest is written by CSPrepare,
+    // CSDepthHalf and CSPyramidDown first. The previous gloss is read only with FLAG_GLOSS, which g_first clears.
+    if (g_shared_idle.step(g_users.load() == 0))
+        for (texture *t : {&g_depth[0], &g_depth[1], &g_normals, &g_pyramid, &g_motion, &g_gloss[0], &g_gloss[1]})
+            drop_texture(*t);
+}
+
+idle_count g_wpyr_idle, g_wenv_idle, g_mv_idle;
+void water_idle(uint64_t)
+{
+    // Built in full at every trace draw before the trace reads it.
+    if (g_wpyr_idle.step(!g_wpyr_on.load()))
+        drop_texture(g_wpyr);
+    // Rays and the colour copy: written in full in the frame the resolve reads them (wenv_fill needs this frame's
+    // pass, and binds them only when its copy and fill were recorded).
+    const bool wenv = g_wenv_on.load();
+    if (g_wenv_idle.step(!wenv))
+        for (texture *t : {&g_wenv_ray, &g_wenv_rayi, &g_wenv_colour})
+            drop_texture(*t);
+    // The multi-view output: written in full by CSMVFill in the frame it is read. The ring stays.
+    if (g_mv_idle.step(!wenv || !g_wenv_views.load()))
+        drop_texture(g_wenv_mv);
+}
+
 void on_destroy_list(command_list *cmd)
 {
     if (list_state *s = cmd->get_private_data<list_state>(); s != nullptr && s->ours_bound)
@@ -2820,6 +3131,7 @@ void register_events()
     reshade::register_event<reshade::addon_event::close_command_list>(on_close);
     reshade::register_event<reshade::addon_event::reset_command_list>(on_reset);
     reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_list);
+    reshade::register_event<reshade::addon_event::present>(on_queue_present);
 }
 
 void unregister_events()
@@ -2827,6 +3139,7 @@ void unregister_events()
     g_on = false;
     g_wpyr_on = false;
     g_wenv_on = false;
+    reshade::unregister_event<reshade::addon_event::present>(on_queue_present);
     reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_list);
     reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset);
     reshade::unregister_event<reshade::addon_event::close_command_list>(on_close);
@@ -2845,12 +3158,58 @@ void unregister_events()
     reshade::unregister_event<reshade::addon_event::init_device>(on_init_device);
 }
 
+bool g_fl_user = false; // USER_AO is on (present only)
+
 void present()
 {
     g_used = 0;
     const uint64_t now = g_present.fetch_add(1) + 1;
-    if (!g_broken)
-        g_retire.release(now);
+    // Foliage thickness: the hook runs while the AO has a foliage copy. Held textures go some frames after their
+    // replacement, and all of them when it is off.
+    if (const bool want = ao_foliage_wanted(); want != g_fl_user)
+    {
+        g_fl_user = want;
+        enable_for(USER_AO, want);
+    }
+    {
+        std::lock_guard lock(g_record_lock);
+        if (!g_fl_user && g_fl_res != nullptr)
+        {
+            g_fl_release.push_back({g_fl_res, now + FL_RELEASE_FRAMES});
+            g_fl_res = nullptr;
+            g_fl_taken = 0;
+        }
+        for (size_t i = 0; i < g_fl_release.size();)
+            if (g_fl_release[i].second <= now)
+            {
+                g_fl_release[i].first->Release();
+                g_fl_release.erase(g_fl_release.begin() + long(i));
+            }
+            else
+                ++i;
+    }
+    if (g_broken)
+        return;
+    {
+        std::lock_guard lock(g_record_lock); // no record of ours runs while textures go
+        shared_idle(now);
+        water_idle(now);
+        for (idle_fn fn : g_idle)
+            fn(now);
+    }
+    g_retire.release(now, ledger_remove);
+    uint64_t held;
+    {
+        std::lock_guard lock(g_ledger_lock);
+        held = g_ledger_bytes;
+    }
+    if ((held > g_ledger_logged ? held - g_ledger_logged : g_ledger_logged - held) > 16ull * 1048576)
+    {
+        g_ledger_logged = held;
+        char text[96];
+        snprintf(text, sizeof(text), "scene hook: our textures hold %.0f MB", held / 1048576.0);
+        dd_log(reshade::log::level::info, text);
+    }
 }
 
 void enable(bool on)
@@ -2885,10 +3244,12 @@ void wpyr_enable(bool on)
     }
 }
 
-void wenv_set(float strength, float smoothing, bool views)
+void wenv_set(float strength, float smoothing, bool views, float distance_smoothing, float far_detail)
 {
     g_wenv_strength = strength;
     g_wenv_smoothing = smoothing;
+    g_wenv_dsmooth = distance_smoothing;
+    g_wenv_detail = far_detail;
     if (g_wenv_views.exchange(views) != views)
         dd_log(reshade::log::level::info, views ? "scene hook: water environment fallback past views on"
                                                 : "scene hook: water environment fallback past views off");

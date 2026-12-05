@@ -55,7 +55,10 @@ const param_def SSIL_DEFS[SSIL_PARAMS] = {
     {"Spread", "Step spread", nullptr, 1.4f, 1.0f, 3.0f, "%.2f", false, false, true},
     {"Facing", "Back-face band", nullptr, 0.1f, 0.0f, 1.0f, "%.2f", false, false, true},
     {"Passes", "Blur passes", nullptr, 2.0f, 0.0f, 3.0f, "%.0f", true, false, true},
-    {"MaxPixels", "Max radius", nullptr, 256.0f, 16.0f, 1024.0f, "%.0f px", false, false, true},
+    {"MaxPixels", "Max radius",
+     "How far each pixel searches on screen, up close. More finds nearby objects that block light, so shade gets"
+     " darker near them. It costs a little more GPU time.",
+     256.0f, 16.0f, 1024.0f, "%.0f px", false, false, false},
     {"DepthTolerance", "Blur depth tolerance", nullptr, 0.02f, 0.005f, 0.2f, "%.3f", false, false, true},
     {"NormalPower", "Blur normal power", nullptr, 8.0f, 1.0f, 64.0f, "%.0f", false, false, true},
 };
@@ -148,13 +151,17 @@ void pass(const scene::frame &f, const scene::shared_set &s)
     g_spec_ran = spec;
     using scene::view;
     const uint32_t slices = uint32_t(v(SSIL_SLICES)), steps = uint32_t(v(SSIL_STEPS));
+    // Foliage thickness: the share in P2.z (0 off), with the G-buffer albedo at t5.
+    const bool foliage = g_ao.foliage < 1.0f && scene::has_input(scene::INPUT_ALBEDO);
     uint32_t c[16] = {tw, th, f.width, f.height, f2u(v(SSIL_RADIUS)), f2u(g_ao.thickness), f2u(v(SSIL_FALLOFF)),
-                      f2u(v(SSIL_SPREAD)), uint32_t(fr.run), fr.flags | (spec ? FLAG_SPEC : 0), 0u,
+                      f2u(v(SSIL_SPREAD)), uint32_t(fr.run), fr.flags | (spec ? FLAG_SPEC : 0),
+                      foliage ? f2u(g_ao.foliage) : 0u,
                       slices | steps << 16 | depth_mip << 24, f2u(v(SSIL_CAP)), f2u(v(SSIL_FACING)),
                       f2u(v(SSIL_MAX_PIXELS)), f2u(g_ao.per_distance)};
     const uint32_t gx = (tw + 7) / 8, gy = (th + 7) / 8;
     scene::dispatch(fr, scene::pipeline(SSILTrace, sizeof(SSILTrace)),
-                    {view::of(*s.depth_now), view::of(*s.normals), view::of(*s.capture), view::of(*s.motion)},
+                    {view::of(*s.depth_now), view::of(*s.normals), view::of(*s.capture), view::of(*s.motion), view(),
+                     foliage ? view::from(scene::INPUT_ALBEDO) : view()},
                     {view::of(g_trace, 0), view(), view(), view(), view(), spec ? view::of(g_spec_trace, 0) : view()},
                     c, gx, gy);
     if (spec)
@@ -222,6 +229,19 @@ void turn(bool on)
     scene::enable_for(scene::USER_SSIL, on);
     dd_log(reshade::log::level::info, on ? "Indirect lighting: on" : "Indirect lighting: off");
 }
+
+// Textures of a pass that has been off a while go (scene::drop_texture). Its next run starts without history anyway.
+scene::idle_count g_idle_all, g_idle_spec;
+void idle(uint64_t)
+{
+    if (g_idle_all.step(!g_on))
+        for (scene::texture *t : {&g_trace, &g_history[0], &g_history[1], &g_length[0], &g_length[1], &g_ping[0],
+                                  &g_ping[1], &g_output})
+            scene::drop_texture(*t);
+    if (g_idle_spec.step(!g_on || g_spec <= 0.0f))
+        for (scene::texture *t : {&g_spec_trace, &g_spec_history[0], &g_spec_history[1], &g_spec_output})
+            scene::drop_texture(*t);
+}
 } // namespace
 
 void ssil_set(const float values[SSIL_PARAMS], const ssil_ao &ao)
@@ -235,6 +255,7 @@ void ssil_set(const float values[SSIL_PARAMS], const ssil_ao &ao)
     g_values[SSIL_SCALE] = g_values[SSIL_SCALE] < 0.75f ? 0.5f : 1.0f;
     g_ao.thickness = std::clamp(ao.thickness, 0.01f, 2.0f);
     g_ao.per_distance = std::clamp(ao.per_distance, 0.0f, 4.0f);
+    g_ao.foliage = std::clamp(ao.foliage, 0.1f, 1.0f);
     g_ao.min_visibility = std::clamp(ao.min_visibility, 0.0f, 1.0f);
     if (g_started)
         turn(g_values[SSIL_STRENGTH] > 0.0f);
@@ -257,4 +278,5 @@ void ssil_start()
 void ssil_register()
 {
     scene::add_pass(pass);
+    scene::add_idle(idle);
 }

@@ -115,7 +115,9 @@ struct shared_set
 
 
 // Each user switches the hook on and off for itself. It runs while any user has it on.
-const uint32_t USER_SSR2 = 0, USER_SSIL = 1, USER_SSS = 2, USERS = 3;
+// USER_AO: the AO's foliage thickness (ao.cpp). While the AO has a foliage copy, the hook takes the G-buffer's albedo
+// at the lighting for the AO pass of the next frame and binds it there.
+const uint32_t USER_SSR2 = 0, USER_SSIL = 1, USER_SSS = 2, USER_AO = 3, USERS = 4;
 
 // Registered once by a user of the hook. Called once a frame after the shared passes, on the game's list.
 typedef void (*pass_fn)(const frame &f, const shared_set &s);
@@ -132,6 +134,25 @@ bool has_input(input i);
 
 // (Re)creates a texture when its size or format changes. True when it was made new (no history in it).
 bool make_texture(texture &t, DXGI_FORMAT format, uint32_t width, uint32_t height, uint32_t mips, bool output);
+// Releases t once the GPU is done with it (retire.h); make_texture makes it again. Only from an idle_fn, for a
+// texture no list has used for DROP_AFTER presents.
+void drop_texture(texture &t);
+// Called from present() once a frame, before the releases.
+typedef void (*idle_fn)(uint64_t presents);
+void add_idle(idle_fn fn);
+// Presents a texture's user is off before the texture goes. Settings change on the present thread, so no list
+// recorded later than that still uses it.
+const uint32_t DROP_AFTER = 8;
+struct idle_count
+{
+    uint32_t n = 0;
+    // True from the DROP_AFTER-th idle present in a row on.
+    bool step(bool idle)
+    {
+        n = idle ? (n < DROP_AFTER ? n + 1 : n) : 0;
+        return n >= DROP_AFTER;
+    }
+};
 // Our pipeline for embedded DXBC (cached by address).
 ID3D12PipelineState *pipeline(const void *code, size_t size);
 // Records one dispatch: transitions, a fresh pair of tables in our heap, root constants (16 values), the game's
@@ -163,5 +184,6 @@ void wpyr_enable(bool on);
 // map along their ray, and the resolve reads our copy. Smoothing is the trace's own (the Smoothing setting). Any
 // missing piece keeps the game's bindings. The reason is logged once. Views: the past views too (wmv.hlsl): a ring of
 // earlier views of the scene the misses are marched through after the map.
-void wenv_set(float strength, float smoothing, bool views);
+// distance_smoothing: the copy's (-1: the game's live value, as smoothing), far_detail: the copy's Far ripple detail.
+void wenv_set(float strength, float smoothing, bool views, float distance_smoothing, float far_detail);
 } // namespace scene

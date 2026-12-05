@@ -40,12 +40,20 @@ float warp_v(float lat, float s, float c)
     return 1.0 - (asinh_(s * (lat - c)) - a0) / (a1 - a0);
 }
 
+// The warp's ends for this dispatch's constants, once a thread (the march reads the map 30 times).
+static float g_wa0 = 0.0, g_wa1 = 1.0;
+
+float warp_v_fast(float lat, float s, float c)
+{
+    return 1.0 - (asinh_(s * (lat - c)) - g_wa0) / (g_wa1 - g_wa0);
+}
+
 // P3.z the warp strength s (0: uniform rows), P2.z the warp's center latitude (float bits, radians).
 float2 env_coord(float3 w, float2 size)
 {
     const float lon = atan2(w.y, w.x), lat = asin(clamp(w.z, -1.0, 1.0));
     return float2((lon + 3.14159265) / 6.28318531,
-                  P3.z > 0.0 ? warp_v(lat, P3.z, asfloat(P2.z)) : (1.57079633 - lat) / 3.14159265);
+                  P3.z > 0.0 ? warp_v_fast(lat, P3.z, asfloat(P2.z)) : (1.57079633 - lat) / 3.14159265);
 }
 
 // Coverage, distance and color of the map along w (bilinear on the premultiplied values).
@@ -117,6 +125,8 @@ float env_march(float3 Q, float3 R, float cmin, float tol, uint bisect, out floa
 [numthreads(8, 8, 1)]
 void CSEnvFill(uint3 id : SV_DispatchThreadID)
 {
+    g_wa0 = asinh_(P3.z * (-1.57079633 - asfloat(P2.z)));
+    g_wa1 = asinh_(P3.z * (1.57079633 - asfloat(P2.z)));
     if (any(id.xy >= P0.xy))
         return;
     const float4 c = TraceColour.Load(int3(id.xy, 0));

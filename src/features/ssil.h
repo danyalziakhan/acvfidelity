@@ -37,6 +37,7 @@ struct ssil_ao
     float thickness = 0.35f;
     float per_distance = 0.0f;
     float min_visibility = 0.0f;
+    float foliage = 1.0f; // foliage occluders count as this share of the thickness, 1 off
 };
 // Applies the values: on while Strength > 0 and the add-on is on. Before ssil_start it only stores them.
 // The window's order: Strength, then Directions before Steps as in the ambient occlusion section. The rest is hidden.

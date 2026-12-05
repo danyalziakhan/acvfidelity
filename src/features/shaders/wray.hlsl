@@ -26,7 +26,8 @@ float3 position_at(uint2 p, float2 size)
     return unproject_abs(uv, TraceSurface.SampleLevel(PointClamp, uv, 0));
 }
 
-// P0.xy trace size. P1.x the copy's Smoothing.
+// P0.xy trace size. P1.x the copy's Smoothing, P1.y its Distance smoothing, P1.z its Far ripple detail (below 0: the
+// game's live constant, which the copy reads then). The ray is stored as the trace marches it: never downward.
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(8, 8, 1)]
 void CSRayInfo(uint3 id : SV_DispatchThreadID)
@@ -45,13 +46,13 @@ void CSRayInfo(uint3 id : SV_DispatchThreadID)
     const float3 P = position_at(id.xy, size);
     float3 V = CB1(2).xyz - P;
     const float dist = length(V);
-    const float f = saturate(foot * CB2(15).x);
-    const float blend = saturate(max(exp2(log2(f) * dist * 0.01) + f, P1.x));
+    const float f = saturate(foot * (P1.y >= 0.0 ? P1.y : CB2(15).x));
+    const float blend = saturate(max(exp2(log2(f) * dist * P1.z) + f, P1.x >= 0.0 ? P1.x : CB2(14).w));
     n = normalize(lerp(n, float3(0.0, 0.0, 1.0), blend));
     V /= max(dist, 1e-6);
     const float3 R = normalize(n * (-2.0 * dot(-V, n)) - V);
     const bool traced = !(dot(V, float3(R.xy, abs(R.z))) > 0.86602) && dist > 0.0;
-    RayNow[id.xy] = float4(R, traced ? dist : 0.0);
+    RayNow[id.xy] = float4(R.xy, abs(R.z), traced ? dist : 0.0);
     const float m = TraceMask.SampleLevel(PointClamp, uv, 0).y;
     const float thr = m > 0.498039 ? CB2(14).z : CB2(14).y;
     const float x = saturate((m * 255.0 - 127.0) / thr * 0.5 + 0.5);

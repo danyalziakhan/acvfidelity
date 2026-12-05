@@ -190,7 +190,9 @@ struct slot
     // Copies replaced by a newer one, and the frame after which they are destroyed. Command lists the game
     // recorded with them may still run for a few frames.
     std::vector<std::pair<uint64_t, uint64_t>> retired;
+    std::atomic<uint64_t> foliage{0}; // the copy with the foliage rule, bound by the scene hook; 0: none
 };
+std::atomic<int> g_foliage_copies{0};
 // Frames since start, counted at present. Replaced copies wait this many frames before they are destroyed.
 std::atomic<uint64_t> g_frame{0};
 const uint64_t RETIRE_FRAMES = 16;
@@ -458,6 +460,35 @@ const size_t BM_AT_MARK[2] = {0xe0c, 0x10e8};
 const size_t BM_AT_END = 0x1150;
 // div r5.x, r5.x, r4.w: the horizon cosine of a side, at AT_DISTANCE.
 const uint32_t BM_GAME_DIV[7] = {0x0700000E, 0x00100012, 5, 0x0010000A, 5, 0x0010003A, 4};
+// Foliage thickness. The game's AO pass reads only depth and normals, so the foliage copy declares the G-buffer's
+// albedo at space-4 t2 (and t3, as the bound table has it) after T1. After each side's depth load
+// (ld r4.w, r5|r6.xyzw, T0[0].yzwx) r16.x becomes the sample's thickness share: its albedo id (w x 255, read at 2x the
+// half-res sample) is 1, the foliage class, or not. The back cosine's capped thickness r10.x is multiplied by it.
+const size_t BM_AT_LD[2] = {0xc68, 0xf44};
+const uint32_t BM_GAME_LD0[8] = {0x0800002d, 0x00100082, 4, 0x00100e46, 5, 0x00207396, 0, 0};
+const uint32_t BM_GAME_LD1[8] = {0x0800002d, 0x00100082, 4, 0x00100e46, 6, 0x00207396, 0, 0};
+const size_t FL_AT_DECL = 0xb4;
+const uint32_t FL_GAME_DECL[7] = {0x07001858, 0x00307E46, 1, 1, 1, 0x5555, 4};
+// dcl_resource_texture2d (float x 4) T2[2:2] and T3[3:3], space=4.
+const uint32_t FL_DECLS[14] = {
+    0x07001858, 0x00307e46, 2, 2, 2, 0x00005555, 4, 0x07001858, 0x00307e46, 3, 3, 3, 0x00005555, 4,
+};
+// ishl r16.xy, r5.xyxx, l(1, 1, 0, 0); mov r16.zw, l(0, 0, 0, 0); ld r16.x, r16.xyzw, T2[2].wwww;
+// mad r16.x, r16.x, l(255), l(0.5); ftou r16.x, r16.x; ieq r16.x, r16.x, l(1);
+// movc r16.x, r16.x, l(share), l(1). Token 4: the side's register, FL_SHARE_SLOT: the share.
+const uint32_t FL_SAMPLE[56] = {
+    0x0a000029, 0x00100032, 16, 0x00100046, 5, 0x00004002, 1, 1, 0, 0,
+    0x08000036, 0x001000c2, 16, 0x00004002, 0, 0, 0, 0,
+    0x0800002d, 0x00100012, 16, 0x00100e46, 16, 0x00207ff6, 2, 2,
+    0x09000032, 0x00100012, 16, 0x0010000a, 16, 0x00004001, 0x437f0000, 0x00004001, 0x3f000000,
+    0x0500001c, 0x00100012, 16, 0x0010000a, 16,
+    0x07000020, 0x00100012, 16, 0x0010000a, 16, 0x00004001, 1,
+    0x09000037, 0x00100012, 16, 0x0010000a, 16, 0x00004001, 0, 0x00004001, 0x3f800000,
+};
+const int FL_SHARE_SLOT = 53;
+// mul r10.x, r10.x, r16.x, after BM_BACK_K's min r10.x, r10.x, l(t) (which ends at token 14).
+const uint32_t FL_MUL[7] = {0x07000038, 0x00100012, 10, 0x0010000a, 10, 0x0010000a, 16};
+const size_t FL_MUL_AT = 14;
 
 float lit(double x)
 {
@@ -519,11 +550,18 @@ template <size_t N> void append(std::vector<uint32_t> &out, const uint32_t (&tok
     out.insert(out.end(), tokens, tokens + N);
 }
 
-bool make_ao_copy(std::vector<uint8_t> &code, const float *v)
+// foliage: also the foliage rule (the copy then reads space-4 t2).
+bool make_ao_copy(std::vector<uint8_t> &code, const float *v, bool foliage = false)
 {
     const bool bitmask = v[AO_METHOD] >= 0.5f;
     // Bitmask thickness per distance: k in t' = min(t, k |d|), 0 off.
     const float per_distance = v[AO_THICK_PER_DIST];
+    foliage = foliage && bitmask && v[AO_FOLIAGE] < 1.0f;
+    // Each site the foliage edit goes to is checked before anything moves.
+    if (foliage && (memcmp(code.data() + FL_AT_DECL, FL_GAME_DECL, sizeof(FL_GAME_DECL)) != 0 ||
+                    memcmp(code.data() + BM_AT_LD[0], BM_GAME_LD0, sizeof(BM_GAME_LD0)) != 0 ||
+                    memcmp(code.data() + BM_AT_LD[1], BM_GAME_LD1, sizeof(BM_GAME_LD1)) != 0))
+        return false;
     const float pi = 3.14159265358979f;
     if (read_u32(code, AT_SLICES) != 2 || read_u32(code, AT_SLICE_ANGLE) != bits(pi / 2.0f) ||
         read_u32(code, AT_STEPS) != 5 || read_u32(code, AT_STEP_SCALE) != bits(0.2f) ||
@@ -626,11 +664,14 @@ bool make_ao_copy(std::vector<uint8_t> &code, const float *v)
                 return false;
             const double t = v[AO_THICKNESS];
             std::vector<uint32_t> after;
-            if (per_distance > 0.0f)
+            if (per_distance > 0.0f || foliage)
             {
                 append(after, BM_BACK_K);
-                after[BM_BACK_K_SLOTS[0]] = bits(lit(per_distance));
+                // Foliage without a cap per distance: k so large that min(k |d|, t) is t.
+                after[BM_BACK_K_SLOTS[0]] = bits(per_distance > 0.0f ? lit(per_distance) : 1e9f);
                 after[BM_BACK_K_SLOTS[1]] = bits(lit(t));
+                if (foliage)
+                    after.insert(after.begin() + FL_MUL_AT, FL_MUL, FL_MUL + std::size(FL_MUL));
             }
             else
             {
@@ -640,6 +681,16 @@ bool make_ao_copy(std::vector<uint8_t> &code, const float *v)
                 after[BM_BACK_SLOTS[2]] = bits(lit(-t * t));
             }
             if (!dxbc_insert(code, AT_DISTANCE[k] + sizeof(BM_GAME_DIV), after.data(), after.size()))
+                return false;
+        }
+        if (foliage)
+        {
+            // This side's thickness share, right after its depth load.
+            uint32_t tokens[std::size(FL_SAMPLE)];
+            memcpy(tokens, FL_SAMPLE, sizeof(tokens));
+            tokens[4] = k == 0 ? 5 : 6;
+            tokens[FL_SHARE_SLOT] = bits(lit(v[AO_FOLIAGE]));
+            if (!dxbc_insert(code, BM_AT_LD[k] + sizeof(BM_GAME_LD0), tokens, uint32_t(std::size(tokens))))
                 return false;
         }
     }
@@ -682,15 +733,29 @@ bool make_ao_copy(std::vector<uint8_t> &code, const float *v)
         if (!replace_tokens(code, AT_DIRECTION_START, std::size(DIRECTION_START), setup))
             return false;
         // The cap per distance uses r10.
-        if (per_distance > 0.0f && !dxbc_set_temps(code, 11))
+        if ((per_distance > 0.0f || foliage) && !dxbc_set_temps(code, 11))
             return false;
     }
+    if (foliage && (!dxbc_insert(code, FL_AT_DECL + sizeof(FL_GAME_DECL), FL_DECLS, uint32_t(std::size(FL_DECLS))) ||
+                    !dxbc_set_temps(code, 17)))
+        return false;
     update_checksum(code);
     return true;
 }
 
+void retire_foliage(slot &s)
+{
+    const uint64_t old = s.foliage.exchange(0);
+    if (old != 0)
+    {
+        s.retired.push_back({old, g_frame.load() + RETIRE_FRAMES});
+        --g_foliage_copies;
+    }
+}
+
 void retire_active(slot &s)
 {
+    retire_foliage(s);
     const uint64_t old = s.active.exchange(0);
     if (old != 0)
         s.retired.push_back({old, g_frame.load() + RETIRE_FRAMES});
@@ -742,6 +807,43 @@ void apply_to(slot &s)
     const uint64_t old = s.active.exchange(copy.handle);
     if (old != 0)
         s.retired.push_back({old, g_frame.load() + RETIRE_FRAMES});
+    // Foliage thickness: a second copy with the rule. The plain one stays bound until the scene hook has set the
+    // G-buffer albedo the foliage copy reads (scene_inject.cpp).
+    retire_foliage(s);
+    if (!blur && v[AO_METHOD] >= 0.5f && v[AO_FOLIAGE] < 1.0f)
+    {
+        std::vector<uint8_t> with = s.code;
+        pipeline foliage = {0};
+        const bool edited = make_ao_copy(with, v, true);
+        desc.code = with.data();
+        desc.code_size = with.size();
+        if (!edited || !s.dev->create_pipeline(s.layout, 1, &sub, &foliage))
+            dd_log(reshade::log::level::warning, "AO: the foliage thickness copy could not be made. Foliage keeps the "
+                                                 "full thickness");
+        else
+        {
+            s.made.push_back(foliage.handle);
+            s.foliage = foliage.handle;
+            ++g_foliage_copies;
+        }
+    }
+}
+
+uint64_t ao_foliage_copy_of(uint64_t game, uint64_t *plain)
+{
+    if (g_foliage_copies.load(std::memory_order_relaxed) == 0 || game == 0)
+        return 0;
+    for (const slot &s : g_slots)
+        if (s.game.load(std::memory_order_acquire) == game)
+        {
+            const uint64_t f = s.foliage.load(std::memory_order_acquire);
+            const uint64_t a = s.active.load(std::memory_order_acquire);
+            if (f == 0)
+                return 0;
+            *plain = a != 0 ? a : game;
+            return f;
+        }
+    return 0;
 }
 
 // The device goes away: every copy made on it goes with it.
@@ -754,6 +856,8 @@ void on_destroy_device(device *dev)
             continue;
         s.game = 0;
         s.active = 0;
+        if (s.foliage.exchange(0) != 0)
+            --g_foliage_copies;
         for (uint64_t handle : s.made)
             dev->destroy_pipeline({handle});
         s.made.clear();
@@ -852,6 +956,8 @@ void on_destroy_pipeline(device *dev, pipeline pipe)
         std::lock_guard lock(g_lock);
         s.game = 0;
         s.active = 0;
+        if (s.foliage.exchange(0) != 0)
+            --g_foliage_copies;
         // Lists the game recorded with the copies have run by the time it
         // destroys its own pipeline.
         for (uint64_t handle : s.made)
@@ -959,15 +1065,18 @@ const param_def AO_DEFS[AO_PARAMS] = {
      "Near objects count as thinner: at most this many times their distance from the shaded spot.\n"
      "Lower lets light into dense grass and bushes. 0 is off.",
      0, 0, 4, "%.2f", false, false, false},
+    {"FoliageThickness", "Foliage thickness", "How thick grass, bushes and leaves count as, a share of Bitmask\n"
+     "thickness. Lower gives fewer halos around plants. 1 treats them like everything else.",
+     1, 0.1f, 1, "%.2f", false, false, false},
 };
 
 // Lighting: bounce, sunlight occlusion, its curve, baked shade blend, sky light by day, contact shadow strength,
 // sky light at night, then the method, the bitmask thickness and its cap per distance.
 const float AO_PRESET_VALUES[PRESETS][AO_PARAMS] = {
-    {2, 5, 100, 2, 0.5f, 1, 5, 128, 256, 1, 0, 0, 0, 1, 40, 4, 1, 0, 3, 0, 1, 1, 1, 0, 0.1f, 0},
-    {3, 10, 100, 2, 0.67f, 1, 5, 213, 512, 2.2f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.12f, 0.27f, 3, 0.75f, 1.12f, 1, 1, 1, 0.45f, 0.95f},
-    {4, 20, 100, 2, 0.83f, 1, 5, 299, 768, 1.8f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.17f, 0.32f, 3, 0.75f, 1.20f, 1, 1, 1, 0.4f, 0.85f},
-    {5, 30, 100, 2, 1.0f, 1, 5, 384, 1024, 1.8f, 1.3f, 0.03f, 0.75f, 0.15f, 40, 16, 1.20f, 0.38f, 3, 0.75f, 1.24f, 1, 1, 1, 0.35f, 0.75f},
+    {2, 5, 100, 2, 0.5f, 1, 5, 128, 256, 1, 0, 0, 0, 1, 40, 4, 1, 0, 3, 0, 1, 1, 1, 0, 0.1f, 0, 1},
+    {3, 10, 100, 2, 0.67f, 1, 5, 213, 512, 2.2f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.08f, 0.27f, 3, 0.75f, 1.12f, 1, 1.17f, 1, 0.45f, 0.70f, 0.5f},
+    {4, 20, 100, 2, 0.83f, 1, 5, 299, 768, 1.8f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.12f, 0.32f, 3, 0.75f, 1.20f, 1, 1.27f, 1, 0.4f, 0.60f, 0.5f},
+    {5, 30, 100, 2, 1.0f, 1, 5, 384, 1024, 1.8f, 1.3f, 0.03f, 0.75f, 0.15f, 40, 16, 1.15f, 0.38f, 3, 0.75f, 1.24f, 1, 1.33f, 1, 0.35f, 0.50f, 0.5f},
 };
 
 void ao_register()
@@ -1027,8 +1136,17 @@ const char *ao_value_name(const param_def &def, float value)
 const char *ao_inactive_note(int param, const float values[AO_PARAMS])
 {
     const bool bitmask = values[AO_METHOD] >= 0.5f;
-    if ((param == AO_THICKNESS || param == AO_THICK_PER_DIST) && !bitmask)
+    if ((param == AO_THICKNESS || param == AO_THICK_PER_DIST || param == AO_FOLIAGE) && !bitmask)
         return "Used with Visibility bitmask.";
     return nullptr;
 }
 
+uint64_t ao_foliage_copy(uint64_t game, uint64_t *plain)
+{
+    return ao_foliage_copy_of(game, plain);
+}
+
+bool ao_foliage_wanted()
+{
+    return g_foliage_copies.load(std::memory_order_relaxed) > 0;
+}

@@ -87,14 +87,14 @@ sections start folded. Click a section's name to open it. Settings that don't ap
 | Preset | Method | Bitmask thickness | Bounce light | Sky light day / night | Sunlight occlusion | Directions x steps | Max radius | Max distance | Falloff start |
 |---|---|---|---|---|---|---|---|---|---|
 | Game | Horizon-based | - | 1.00 | 1.00 / 1.00 | 0 | 2 x 5 | 128 px | 256 m | 0.50 |
-| Fidelity I | Visibility bitmask | 0.45 m | 1.12 | 1.12 / 1.00 | 0.27 | 3 x 10 | 213 px | 512 m | 0.67 |
-| Fidelity II | Visibility bitmask | 0.40 m | 1.17 | 1.20 / 1.00 | 0.32 | 4 x 20 | 299 px | 768 m | 0.83 |
-| Fidelity III | Visibility bitmask | 0.35 m | 1.20 | 1.24 / 1.00 | 0.38 | 5 x 30 | 384 px | 1024 m | 1.00 |
+| Fidelity I | Visibility bitmask | 0.45 m | 1.08 | 1.12 / 1.17 | 0.27 | 3 x 10 | 213 px | 512 m | 0.67 |
+| Fidelity II | Visibility bitmask | 0.40 m | 1.12 | 1.20 / 1.27 | 0.32 | 4 x 20 | 299 px | 768 m | 0.83 |
+| Fidelity III | Visibility bitmask | 0.35 m | 1.15 | 1.24 / 1.33 | 0.38 | 5 x 30 | 384 px | 1024 m | 1.00 |
 
 Sample spread is 2.2 in Fidelity I and 1.8 in II and III. Far occluder fade is 0 in Fidelity I and II and 0.75 in
-III. Bitmask thickness per distance is 0.95 in Fidelity I, 0.85 in II and 0.75 in III. Every Fidelity preset uses Baked
-shade blend 0.75, Blur width 0.15, Blur normal edge 16, Min offset 1.3 px and Min visibility 0.03. Strength and Radius
-stay at the game's values.
+III. Bitmask thickness per distance is 0.70 in Fidelity I, 0.60 in II and 0.50 in III. Every Fidelity preset uses
+Foliage thickness 0.5, Baked shade blend 0.75, Blur width 0.15, Blur normal edge 16, Min offset 1.3 px and Min
+visibility 0.03. Strength and Radius stay at the game's values.
 
 - **Strength** sets how dark the shade gets. It shows most in shade and indoors.
 - **Radius** is how far from each pixel occlusion is looked for. Larger fills deep recesses but can add dark
@@ -107,6 +107,9 @@ stay at the game's values.
 - **Bitmask thickness per distance** makes things close to a pixel count as thinner: at most this many times their
   distance from it. Lower lets light into the dark cores of grass clumps and bushes. 0 turns it off. It is grayed
   out with Horizon-based.
+- **Foliage thickness** makes grass, bushes and leaves count as thinner than other things, as a share of Bitmask
+  thickness. Lower gives fewer dark halos around plants and lighter ground between them. 1 treats them like
+  everything else. The indirect lighting uses it too. It is grayed out with Horizon-based.
 - **Bounce light** raises the game's ambient light in shade.
 - **Sky light (day)** and **Sky light (night)** set the sky's light in shade. The add-on reads how bright the
   sky is and blends between the two at dusk and dawn.
@@ -145,6 +148,8 @@ stay at the game's values.
 - **Radius** is how far a surface may be to light a spot. Larger costs more GPU time.
 - **Directions** and **Steps** set how many samples each pixel takes. More gives steadier light and costs more
   GPU time.
+- **Max radius** is how far each pixel searches on screen up close. 256 px in every preset. More finds nearby
+  objects that block light, so shade near them gets darker.
 - It uses the Bitmask thickness from the Ambient occlusion section, so both treat objects as equally thick.
 - It works only with the Visibility bitmask AO method. With Horizon-based it is off and its settings are kept.
 - The presets reach farther as they go up. Their strength is set so all three give about the same amount of
@@ -270,6 +275,8 @@ renders at a lower resolution and costs less.
 - ACV Fidelity writes `acvfidelity.log` next to `ACValhalla.exe`. It starts fresh each time the game starts.
   Attach it together with `acvfidelity.ini` when you report a problem.
 - For a detailed log, set `Debug=1` under `[Diagnostics]` in `acvfidelity.ini`.
+- When video memory is 95% full or more, the window's status line says so. The game then streams from system
+  memory and can stutter. Lower the distances in Level of detail.
 - ReShade's **Generic Depth** add-on can crash the game on a fast travel or a loading screen. ACV Fidelity
   doesn't need it. Turn it off in the **Add-ons** tab unless an effect you use needs ReShade's depth. If it
   stays on, ACV Fidelity sets `DepthCopyBeforeClears=2` under `[DEPTH]` in `ReShade.ini` to stop the crash.

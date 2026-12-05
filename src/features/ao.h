@@ -47,6 +47,9 @@ enum ao_param
     AO_METHOD,
     AO_THICKNESS,
     AO_THICK_PER_DIST,
+    // Foliage occluders (the G-buffer's grass, bush and leaf class) count as this share of the bitmask thickness.
+    // 1 leaves the shader unchanged.
+    AO_FOLIAGE,
     AO_PARAMS
 };
 const int AO_LIGHT_FIRST = AO_BOUNCE;
@@ -55,7 +58,7 @@ extern const float AO_PRESET_VALUES[PRESETS][AO_PARAMS];
 // The window's order, in groups: look, light in shade, quality, shape of the shade. The settings not shown in the
 // window follow.
 const int AO_ORDER[AO_PARAMS] = {
-    AO_STRENGTH,     AO_RADIUS,      AO_METHOD,        AO_THICKNESS,  AO_THICK_PER_DIST, AO_BOUNCE, // look
+    AO_STRENGTH,     AO_RADIUS,      AO_METHOD,        AO_THICKNESS,  AO_THICK_PER_DIST, AO_FOLIAGE, AO_BOUNCE, // look
     AO_SKY,          AO_SKY_NIGHT,   AO_SUN,           AO_BLEND,                      // light in shade
     AO_DIRECTIONS,   AO_STEPS,       AO_SPREAD,        AO_MAX_PIXELS, AO_MAX_DISTANCE, // quality
     AO_FALLOFF_START, AO_THIN_COMPENSATION, AO_MIN_OFFSET, AO_MIN_VISIBILITY, // shape
@@ -74,4 +77,9 @@ const char *ao_value_name(const param_def &def, float value);
 // For a setting the method doesn't use at these values, such as Bitmask thickness with horizon-based. The window
 // grays it out with this note. nullptr when it is in use.
 const char *ao_inactive_note(int param, const float values[AO_PARAMS]);
+// Foliage thickness: the AO pass's copy with the foliage rule for the game's AO pipeline `game`, or 0. It reads the
+// G-buffer's albedo at space-4 t2, which the scene hook binds (scene_inject.cpp). *plain: the copy to bind without.
+uint64_t ao_foliage_copy(uint64_t game, uint64_t *plain);
+// True while a foliage copy exists.
+bool ao_foliage_wanted();
 

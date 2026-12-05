@@ -1097,7 +1097,11 @@ void apply_all()
     // The environment fallback rides on the pyramid route (its map and rays are made at the trace's draw). 1 the
     // map, 2 the map and the past views.
     const float env = skip_on(g_values) ? g_values[SSR_ENV_FALLBACK] : 0.0f;
-    scene::wenv_set(env >= 0.5f ? 1.0f : 0.0f, g_values[SSR_SMOOTHING], env >= 1.5f);
+    // The fallback's rays repeat the trace copy's: a value the copy keeps at the game's is read live there (-1).
+    scene::wenv_set(env >= 0.5f ? 1.0f : 0.0f, differs(g_values, SSR_SMOOTHING) ? g_values[SSR_SMOOTHING] : -1.0f,
+                    env >= 1.5f,
+                    differs(g_values, SSR_DISTANCE_SMOOTHING) ? g_values[SSR_DISTANCE_SMOOTHING] : -1.0f,
+                    g_values[SSR_FAR_DETAIL]);
 }
 
 void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const pipeline_subobject *subobjects,

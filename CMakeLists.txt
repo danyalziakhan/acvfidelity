@@ -38,6 +38,7 @@ add_library(acvfidelity SHARED
     src/features/ssr2.cpp
     src/features/ssil.cpp
     src/features/sss.cpp
+    src/features/vram.cpp
     src/acvfidelity.rc)
 target_include_directories(acvfidelity PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}/generated

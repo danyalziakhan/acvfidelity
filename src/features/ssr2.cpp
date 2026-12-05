@@ -155,6 +155,17 @@ void turn(bool on)
     scene::enable(on);
     dd_log(reshade::log::level::info, on ? "Surface reflections: on" : "Surface reflections: off");
 }
+
+// Textures of a pass that has been off a while go (scene::drop_texture). The hook's next run starts without history.
+scene::idle_count g_idle_all, g_idle_resolved;
+void idle(uint64_t)
+{
+    if (g_idle_all.step(!g_on))
+        for (scene::texture *t : {&g_trace, &g_history[0], &g_history[1], &g_length[0], &g_length[1], &g_output})
+            scene::drop_texture(*t);
+    if (g_idle_resolved.step(!g_on || v(MAT_SCALE) >= 1.0f))
+        scene::drop_texture(g_resolved);
+}
 } // namespace
 
 void ssr2_set(const float values[MAT_PARAMS])
@@ -179,4 +190,5 @@ void ssr2_start()
 void ssr2_register()
 {
     scene::add_pass(pass);
+    scene::add_idle(idle);
 }
