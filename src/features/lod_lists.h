@@ -2,12 +2,12 @@
 
 #include <cstdint>
 
-// The game's object list and pool limits. Its GPU-driven draw path appends one record per visible instance to three
-// GPU lists (shaders 77A0F61866AE206C, 2D5D5E18660ACDB0, DA15975FDE826AC5). Their capacity is the return value of a
-// tiny function (ACValhalla.exe+0x92CD40 in Steam build 26142239: mov eax, 0x80000; ret). The lists' constructor
-// (+0x16F3200) sizes their buffers from it, and per-frame code puts the same value into the shaders' clamps. Past
-// the capacity the last list drops records and its per-draw clamp empties whole draws, so trees, canopies and
-// building parts vanish at high detail.
+// The game's object list and pool limits. Its GPU-driven draw path appends one record per visible instance to three GPU
+// lists (shaders 77A0F61866AE206C, 2D5D5E18660ACDB0, DA15975FDE826AC5). Their capacity is the return value of a tiny
+// function (ACValhalla.exe+0x92CD40 in Steam build 26142239: mov eax, 0x80000; ret). The lists' constructor
+// (+0x16F3200) sizes their buffers from it. Per-frame code puts the same value into the shaders' clamps. Past the
+// capacity the last list drops records and its per-draw clamp empties whole draws. So trees, canopies and building
+// parts vanish at high detail.
 //
 // The add-on points the 13 calls of that function at its own code. The 6 calls inside the constructor return the
 // raised capacity at once and note the constructor's object. The other 7 (per-frame clamps, budgets, a memory sum)
@@ -28,7 +28,7 @@
 // capacity / 4. range_unit 0: FDC8 at 4 x its peak at the window's maxima (13,771), a multiple of 0x4000.
 bool lod_lists_install(uint32_t capacity, uint32_t pass_capacity = 0, uint32_t range_unit = 0);
 // At add-on load too. The LOD owner's CPU slot pools (batch, +0x9C0, +0xD00, instance) get 2x the game's capacity
-// through the 4 pool constructor calls of the owner constructor (ACValhalla.exe+0x8E1190). Owners made afterwards
+// through the 4 pool constructor calls of the owner constructor (ACValhalla.exe+0x8E1190). Owners made afterward
 // use it.
 bool lod_lists_install_pools();
 #ifdef ACVF_LOD_LISTS_TEST
@@ -39,13 +39,13 @@ bool lod_lists_test_ranges();
 bool lod_lists_install_pools_at(uint8_t *base);
 uint8_t *lod_lists_test_pool_cave();
 #endif
-// The instance records 9969 writes for each pass are read again in the next frame. The game declares their buffer
-// as frame memory, which it may hand to another resource in between. Above the game's detail this breaks geometry,
-// shows black flicker and can fault the GPU. At add-on load, lod_lists_install_own_memory finds the declaration's
-// flags at ACValhalla.exe+0x171DA61 (mov dword [rsp+0x20], 0xC8102) by its exact bytes. Once a frame from the LOD
-// control: above true gives the buffer its own memory (0xC8122), false gives the game's flags back. The game declares
-// it every frame, so a change takes effect at the next frame. Nothing is written when the bytes differ or the
-// declaration was not looked for.
+// The instance records 9969 writes for each pass are read again in the next frame. The game declares their buffer as
+// frame memory. It may hand that memory to another resource in between. Above the game's detail this breaks geometry,
+// shows black flicker and can fault the GPU. At add-on load, lod_lists_install_own_memory finds the declaration's flags
+// at ACValhalla.exe+0x171DA61 (mov dword [rsp+0x20], 0xC8102) by its exact bytes. Once a frame from the LOD control:
+// above true gives the buffer its own memory (0xC8122), false gives the game's flags back. The game declares it every
+// frame. So a change takes effect at the next frame. Nothing is written when the bytes differ or the declaration was
+// not looked for.
 bool lod_lists_install_own_memory();
 void lod_lists_own_memory(bool above);
 #ifdef ACVF_LOD_LISTS_TEST

@@ -1,4 +1,5 @@
-// Clarity (the Water haze setting), the Fresnel floor and the sky probe's ramp edit, which only the offline checks use.
+// Clarity (the Water haze setting), the Fresnel floor and the sky probe's ramp edit. Only the offline checks use the
+// ramp edit.
 // The water lighting shaders build the pixel as
 //     body + F_env (reflection) + sun
 // The body is the light from inside the water: in-scatter, crest light and the albedo term. The game adds it with
@@ -555,8 +556,8 @@ bool clarity_patch(std::vector<uint8_t> &code, float strength, const char **why)
 //   mul rR.z, rR.z, rR.z                        the ramp weight
 //   add rE.?, -rP.?, CB3[0][37].z
 //   mad rP.?, rR.z, rE.?, rP.?                  the lerp, the weight's only read
-// Edit: mul rR.z, rR.z, l(q) after the square. The site must be the only one, and rR.z written again in straight
-// code before any read after the lerp.
+// Edit: mul rR.z, rR.z, l(q) after the square. The site must be the only one. rR.z must be written again in
+// straight code before any read after the lerp.
 bool skyhaze_patch(std::vector<uint8_t> &code, float weight, const char **why)
 {
     auto fail = [&](const char *reason) {
@@ -634,7 +635,7 @@ bool skyhaze_patch(std::vector<uint8_t> &code, float weight, const char **why)
 
 // Fresnel floor. The game's F_env uses the per-pixel wave normal and a roughness term. At far grazing angles it falls
 // far below the water's own Schlick value. So the far reflection fades and the body and foam make a flat veil. The
-// edit goes right after F_env, before Clarity's save of it, so the body's 1 - F uses the result. Two temps rT, rU:
+// edit goes right after F_env and before Clarity's save of it. So the body's 1 - F uses the result. Two temps rT, rU:
 //   ripples: the game's own 1 - n.V (n the wave normal) from the add right before F_env's power:
 //     add rT.w, -rN.?, 1
 //   flat: up . V from the pixel's world position and the camera:
@@ -644,7 +645,7 @@ bool skyhaze_patch(std::vector<uint8_t> &code, float weight, const char **why)
 //   then: mul rT.x, rT.w, rT.w / mul rT.x, rT.x, rT.x / mul rT.w, rT.x, rT.w        (1 - c)^5
 //   add rT.x, -rT.w, 1 / mad rU.xyz, CB3[0][45].xyzx, rT.xxxx, rT.wwww             Schlick with the game's F0
 //   max rF.xyz, rF.xyzx, rU.xyzx
-// The flat one gives every pixel the flat water's value where it is higher, so ripples lose their own contrast.
+// The flat one gives every pixel the flat water's value where it is higher. So ripples lose their own contrast.
 // The ripple one keeps each ripple's n.V and drops only the roughness falloff.
 // ripples site: add rA.c, -rN.d, l(1) then log rA.c, rA.c within the 12 instructions before the 22.7 term, rN.d not
 // written again before F_env. flat P site: add rP.xyz, r?, CB2[0][2].xyzx in straight code before any flow, rP.xyz

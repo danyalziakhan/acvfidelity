@@ -1,9 +1,9 @@
 // ACV Fidelity
 //
 // Takes Assassin's Creed Valhalla's graphics past its own highest settings.
-// Ambient occlusion is in ao.cpp and reflections in ssr.cpp. Level of detail lowers the game's LOD factor
-// (lod.cpp) to keep the detailed models on screen farther away. The per-category distances and the pause
-// during loads are in lod_control.cpp.
+// Ambient occlusion is in ao.cpp. Sky and ambient light are in light.cpp. Reflections are in ssr.cpp. Level of
+// detail lowers the game's LOD factor (lod.cpp) to keep the detailed models on screen farther away. The per-category
+// distances and the pause during loads are in lod_control.cpp.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -93,6 +93,7 @@ const float STREAM_PRESETS[PRESETS] = {1.0f, 2.0f, 2.0f, 2.0f};
 const float MAX_STREAM = 2.0f;
 float g_streaming = 1.0f;
 float g_ao[AO_PARAMS];
+float g_light[LIGHT_PARAMS];
 float g_ssr[SSR_PARAMS];
 float g_mat[MAT_PARAMS];
 float g_ssil[SSIL_PARAMS];
@@ -129,7 +130,8 @@ void load_values(const char *section, const param_def *defs, const float *preset
 void save_value(const char *section, const param_def &def, float value);
 
 // A section of acvfidelity.ini that doesn't match this version is reset to Fidelity II and written back clean.
-// That covers an old section name, an unknown or missing key, and a value that doesn't parse or is out of range.
+// That covers an old section name and an unknown or missing key. It also covers a value that doesn't parse or is out
+// of range.
 // Old values are not migrated. One log line per section reset.
 struct ini_key
 {
@@ -223,6 +225,20 @@ void save_lod();
 
 float grass_for(float clutter);
 
+// Before 0.9.3's Bounce light (day) and (night) the section had one Bounce light.
+const char *const OLD_BOUNCE_KEY = "BounceLight";
+
+// A Sky and ambient light key of this version or the one before, in its own spelling. nullptr for any other.
+const char *light_key(const std::string &key)
+{
+    if (_stricmp(key.c_str(), OLD_BOUNCE_KEY) == 0)
+        return OLD_BOUNCE_KEY;
+    for (int i = 0; i < LIGHT_PARAMS; ++i)
+        if (_stricmp(key.c_str(), LIGHT_DEFS[i].key) == 0)
+            return LIGHT_DEFS[i].key;
+    return nullptr;
+}
+
 void load_settings()
 {
     config_open();
@@ -231,8 +247,8 @@ void load_settings()
         const float key = config_float("General", "ToggleKey", float(VK_F11));
         g_toggle_key = key >= 0.0f && key < 256.0f ? int(key) : VK_F11;
     }
-    // An ini from before 0.9.0 has neither switch under [LevelOfDetail]. Its sections hold the old presets' values, so
-    // each one is set to Fidelity II once. The switches are written below, so this happens only once.
+    // An ini from before 0.9.0 has neither switch under [LevelOfDetail]. Its sections hold the old presets' values.
+    // Each one is set to Fidelity II once. The switches are written below. So this happens only once.
     const bool old_ini = config_float("LevelOfDetail", "RaiseLimits", -1.0f) < 0.0f &&
                          config_float("LevelOfDetail", "SeparateObjectMemory", -1.0f) < 0.0f;
     bool reset_all = false;
@@ -242,7 +258,8 @@ void load_settings()
     }
     if (reset_all)
     {
-        for (const char *section : {"LevelOfDetail", "AmbientOcclusion", "IndirectLighting", "ScreenSpaceShadows",
+        for (const char *section : {"LevelOfDetail", "AmbientOcclusion", "SkyAndAmbientLight", "SkyAndSunlight",
+                                    "IndirectLighting", "ScreenSpaceShadows",
                                     "ScreenSpaceReflectionsSurfaces", "ScreenSpaceReflectionsWater",
                                     "ScreenSpaceReflections"})
             config_remove_section(section);
@@ -277,45 +294,236 @@ void load_settings()
             config_set("LevelOfDetail", "SeparateObjectMemory", 1);
         }
     }
+    // Whether a section's lines hold a key, in any case.
+    auto has_key = [](const std::vector<std::pair<std::string, std::string>> &lines, const char *key) {
+        for (const auto &line : lines)
+            if (_stricmp(line.first.c_str(), key) == 0)
+                return true;
+        return false;
+    };
     {
         std::vector<std::pair<std::string, std::string>> lines;
-        bool there = false;
-        if (config_section("AmbientOcclusion", lines))
+        if (config_section("AmbientOcclusion", lines) && !has_key(lines, AO_DEFS[AO_FOLIAGE].key))
         {
-            for (const auto &line : lines)
-                there |= _stricmp(line.first.c_str(), AO_DEFS[AO_FOLIAGE].key) == 0;
-            // 0.9.1 had no Foliage thickness and other values for these three. A section that holds one of 0.9.1's
+            // 0.9.1 had no Foliage thickness and other values for Bitmask thickness per distance, Bounce light and
+            // Sky light (night). Bounce and sky light were in this section too. A section that holds one of 0.9.1's
             // presets exactly moves to the same preset of this version. Any other section is reset to Fidelity II
             // below, as for any missing key.
-            const int changed[3] = {AO_SKY_NIGHT, AO_BOUNCE, AO_THICK_PER_DIST};
-            const float old_values[PRESETS][3] = {{1, 1, 0}, {1, 1.12f, 0.95f}, {1, 1.17f, 0.85f}, {1, 1.20f, 0.75f}};
-            for (int p = 0; p < PRESETS && !there; ++p)
+            const float old_per_distance[PRESETS] = {0, 0.95f, 0.85f, 0.75f};
+            const float old_bounce[PRESETS] = {1, 1.12f, 1.17f, 1.20f};
+            const float old_night[PRESETS] = {1, 1, 1, 1};
+            auto value = [](const char *key) { return config_float("AmbientOcclusion", key, NAN); };
+            for (int p = 0; p < PRESETS; ++p)
             {
                 bool same = true;
                 for (int i = 0; i < AO_PARAMS && same; ++i)
                 {
                     if (i == AO_FOLIAGE || AO_DEFS[i].advanced)
                         continue;
-                    float v = AO_PRESET_VALUES[p][i];
-                    for (int c = 0; c < 3; ++c)
-                        if (changed[c] == i)
-                            v = old_values[p][c];
-                    same = std::fabs(config_float("AmbientOcclusion", AO_DEFS[i].key, NAN) - v) < 1e-4f;
+                    const float v = i == AO_THICK_PER_DIST ? old_per_distance[p] : AO_PRESET_VALUES[p][i];
+                    same = std::fabs(value(AO_DEFS[i].key) - v) < 1e-4f;
                 }
-                if (same)
+                for (int i = 0; i < LIGHT_PARAMS && same; ++i)
                 {
-                    save_value("AmbientOcclusion", AO_DEFS[AO_FOLIAGE], AO_PRESET_VALUES[p][AO_FOLIAGE]);
-                    for (int c = 0; c < 3; ++c)
-                        save_value("AmbientOcclusion", AO_DEFS[changed[c]], AO_PRESET_VALUES[p][changed[c]]);
-                    dd_log(reshade::log::level::info, "acvfidelity.ini: [AmbientOcclusion] moved to this version's preset");
-                    there = true;
+                    if (i == LIGHT_DIRECTIONAL || i == LIGHT_BOUNCE_NIGHT)
+                        continue;
+                    const float v = i == LIGHT_BOUNCE_DAY    ? old_bounce[p]
+                                    : i == LIGHT_SKY_NIGHT ? old_night[p]
+                                                           : LIGHT_PRESET_VALUES[p][i];
+                    same = std::fabs(value(i == LIGHT_BOUNCE_DAY ? OLD_BOUNCE_KEY : LIGHT_DEFS[i].key) - v) < 1e-4f;
                 }
+                if (!same)
+                    continue;
+                save_value("AmbientOcclusion", AO_DEFS[AO_FOLIAGE], AO_PRESET_VALUES[p][AO_FOLIAGE]);
+                save_value("AmbientOcclusion", AO_DEFS[AO_THICK_PER_DIST], AO_PRESET_VALUES[p][AO_THICK_PER_DIST]);
+                // Moved to [SkyAndAmbientLight] below.
+                config_remove_key("AmbientOcclusion", OLD_BOUNCE_KEY);
+                for (int i : {LIGHT_BOUNCE_DAY, LIGHT_BOUNCE_NIGHT, LIGHT_SKY_NIGHT})
+                    save_value("AmbientOcclusion", LIGHT_DEFS[i], LIGHT_PRESET_VALUES[p][i]);
+                dd_log(reshade::log::level::info, "acvfidelity.ini: [AmbientOcclusion] moved to this version's preset");
+                break;
+            }
+        }
+    }
+    {
+        // A 0.9.3 test build had [SkyAndSunlight] with bounce and sky light, sunlight occlusion and baked shade blend.
+        // Bounce and sky light move to [SkyAndAmbientLight]. The other two go back to [AmbientOcclusion]. Values kept.
+        std::vector<std::pair<std::string, std::string>> lines, other;
+        if (config_section("SkyAndSunlight", lines))
+        {
+            const bool to_light = !config_section("SkyAndAmbientLight", other);
+            for (const auto &[key, value] : lines)
+            {
+                if (const char *k = light_key(key); to_light && k != nullptr)
+                    config_set_text("SkyAndAmbientLight", k, value.c_str());
+                for (int i : {AO_SUN, AO_BLEND})
+                    if (_stricmp(key.c_str(), AO_DEFS[i].key) == 0 && config_section("AmbientOcclusion", other) &&
+                        !has_key(other, AO_DEFS[i].key))
+                        config_set_text("AmbientOcclusion", AO_DEFS[i].key, value.c_str());
+            }
+            config_remove_section("SkyAndSunlight");
+            dd_log(reshade::log::level::info, "acvfidelity.ini: [SkyAndSunlight] split into [SkyAndAmbientLight] and "
+                                              "[AmbientOcclusion]. Values kept");
+        }
+    }
+    {
+        // 0.9.2 kept bounce and sky light in [AmbientOcclusion]. They move to [SkyAndAmbientLight] with their values.
+        // The check below then treats them as any other section. From a 0.9.1 section that was not one of its
+        // presets (no Foliage thickness) they don't move: both sections are set to Fidelity II.
+        std::vector<std::pair<std::string, std::string>> lines, sky;
+        if (config_section("AmbientOcclusion", lines) && !config_section("SkyAndAmbientLight", sky))
+        {
+            const bool current = has_key(lines, AO_DEFS[AO_FOLIAGE].key);
+            bool found = false;
+            for (const auto &[key, value] : lines)
+                if (const char *k = light_key(key))
+                {
+                    found = true;
+                    if (current)
+                        config_set_text("SkyAndAmbientLight", k, value.c_str());
+                    config_remove_key("AmbientOcclusion", key.c_str());
+                }
+            if (found)
+                dd_log(current ? reshade::log::level::info : reshade::log::level::warning,
+                       current ? "acvfidelity.ini: bounce and sky light moved from [AmbientOcclusion] to "
+                                 "[SkyAndAmbientLight]. Values kept"
+                               : "acvfidelity.ini: [SkyAndAmbientLight] set to Fidelity II (old values in "
+                                 "[AmbientOcclusion])");
+        }
+    }
+    // The earlier presets' Sky light (night). A 0.9.1 section moved above already holds this version's.
+    const float old_night[PRESETS] = {1, 1.17f, 1.27f, 1.33f};
+    // 0.9.3 split Bounce light into day and night. A section that holds one of the presets exactly gets that preset's
+    // day and night values. Without Directional sky light the earlier Sky light (night) counts too. Any other section
+    // gets its Bounce light as both.
+    {
+        std::vector<std::pair<std::string, std::string>> lines;
+        if (config_section("SkyAndAmbientLight", lines) && has_key(lines, OLD_BOUNCE_KEY) &&
+            !has_key(lines, LIGHT_DEFS[LIGHT_BOUNCE_DAY].key) && !has_key(lines, LIGHT_DEFS[LIGHT_BOUNCE_NIGHT].key))
+        {
+            auto value = [](const char *key) { return config_float("SkyAndAmbientLight", key, NAN); };
+            const bool dir = has_key(lines, LIGHT_DEFS[LIGHT_DIRECTIONAL].key);
+            int match = PRESETS;
+            for (int p = 0; p < PRESETS && match == PRESETS; ++p)
+            {
+                auto equal = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+                const float *preset = LIGHT_PRESET_VALUES[p];
+                const float night = value(LIGHT_DEFS[LIGHT_SKY_NIGHT].key);
+                if (equal(value(OLD_BOUNCE_KEY), preset[LIGHT_BOUNCE_DAY]) &&
+                    equal(value(LIGHT_DEFS[LIGHT_SKY_DAY].key), preset[LIGHT_SKY_DAY]) &&
+                    (equal(night, preset[LIGHT_SKY_NIGHT]) || (!dir && equal(night, old_night[p]))) &&
+                    (!dir || equal(value(LIGHT_DEFS[LIGHT_DIRECTIONAL].key), preset[LIGHT_DIRECTIONAL])))
+                    match = p;
+            }
+            std::string old;
+            for (const auto &[key, text] : lines)
+                if (_stricmp(key.c_str(), OLD_BOUNCE_KEY) == 0)
+                    old = text;
+            char line[192];
+            if (match < PRESETS)
+            {
+                save_value("SkyAndAmbientLight", LIGHT_DEFS[LIGHT_BOUNCE_DAY],
+                           LIGHT_PRESET_VALUES[match][LIGHT_BOUNCE_DAY]);
+                save_value("SkyAndAmbientLight", LIGHT_DEFS[LIGHT_BOUNCE_NIGHT],
+                           LIGHT_PRESET_VALUES[match][LIGHT_BOUNCE_NIGHT]);
+                snprintf(line, sizeof(line),
+                         "acvfidelity.ini: [SkyAndAmbientLight] Bounce light split into day and night: %s's "
+                         "%.2f / %.2f",
+                         PRESET_NAMES[match], LIGHT_PRESET_VALUES[match][LIGHT_BOUNCE_DAY],
+                         LIGHT_PRESET_VALUES[match][LIGHT_BOUNCE_NIGHT]);
+            }
+            else
+            {
+                config_set_text("SkyAndAmbientLight", LIGHT_DEFS[LIGHT_BOUNCE_DAY].key, old.c_str());
+                config_set_text("SkyAndAmbientLight", LIGHT_DEFS[LIGHT_BOUNCE_NIGHT].key, old.c_str());
+                snprintf(line, sizeof(line),
+                         "acvfidelity.ini: [SkyAndAmbientLight] Bounce light split into day and night: both %s "
+                         "(value kept)",
+                         old.c_str());
+            }
+            config_remove_key("SkyAndAmbientLight", OLD_BOUNCE_KEY);
+            dd_log(reshade::log::level::info, line);
+        }
+    }
+    // 0.9.3 added Directional sky light. Fidelity I-III also got other Sky light (night) and Indirect lighting
+    // Strength (night) values. A [SkyAndAmbientLight] without the new key is from before. A section that holds one of
+    // the earlier presets exactly moves to the same preset of this version. Any other keeps its values and gets the
+    // default preset's Directional sky light. [IndirectLighting] follows the same rule below.
+    bool before_dir = true;
+    {
+        std::vector<std::pair<std::string, std::string>> lines;
+        if (config_section("SkyAndAmbientLight", lines))
+        {
+            before_dir = !has_key(lines, LIGHT_DEFS[LIGHT_DIRECTIONAL].key);
+            if (before_dir)
+            {
+                auto value = [](const char *key) { return config_float("SkyAndAmbientLight", key, NAN); };
+                int match = PRESETS;
+                for (int p = 0; p < PRESETS && match == PRESETS; ++p)
+                {
+                    bool same = true;
+                    for (int i = 0; i < LIGHT_PARAMS && same; ++i)
+                    {
+                        if (i == LIGHT_DIRECTIONAL)
+                            continue;
+                        const float v = value(LIGHT_DEFS[i].key);
+                        same = std::fabs(v - LIGHT_PRESET_VALUES[p][i]) < 1e-4f ||
+                               (i == LIGHT_SKY_NIGHT && std::fabs(v - old_night[p]) < 1e-4f);
+                    }
+                    if (same)
+                        match = p;
+                }
+                char text[192];
+                if (match < PRESETS)
+                {
+                    save_value("SkyAndAmbientLight", LIGHT_DEFS[LIGHT_SKY_NIGHT],
+                               LIGHT_PRESET_VALUES[match][LIGHT_SKY_NIGHT]);
+                    save_value("SkyAndAmbientLight", LIGHT_DEFS[LIGHT_DIRECTIONAL],
+                               LIGHT_PRESET_VALUES[match][LIGHT_DIRECTIONAL]);
+                    snprintf(text, sizeof(text),
+                             "acvfidelity.ini: [SkyAndAmbientLight] moved to this version's %s (Sky light (night) %.2f, "
+                             "Directional sky light %.2f)",
+                             PRESET_NAMES[match], LIGHT_PRESET_VALUES[match][LIGHT_SKY_NIGHT],
+                             LIGHT_PRESET_VALUES[match][LIGHT_DIRECTIONAL]);
+                }
+                else
+                {
+                    const float dir = LIGHT_PRESET_VALUES[LIGHT_DEFAULT_PRESET][LIGHT_DIRECTIONAL];
+                    save_value("SkyAndAmbientLight", LIGHT_DEFS[LIGHT_DIRECTIONAL], dir);
+                    snprintf(text, sizeof(text),
+                             "acvfidelity.ini: [SkyAndAmbientLight] Directional sky light added (%.2f). Other values kept",
+                             dir);
+                }
+                dd_log(reshade::log::level::info, text);
             }
         }
     }
     check_section("AmbientOcclusion", keys_of(AO_DEFS, AO_PARAMS), {}, [] {
         write_preset("AmbientOcclusion", AO_DEFS, &AO_PRESET_VALUES[0][0], AO_PARAMS, AO_DEFAULT_PRESET);
     });
+    check_section("SkyAndAmbientLight", keys_of(LIGHT_DEFS, LIGHT_PARAMS), {}, [] {
+        write_preset("SkyAndAmbientLight", LIGHT_DEFS, &LIGHT_PRESET_VALUES[0][0], LIGHT_PARAMS, LIGHT_DEFAULT_PRESET);
+    });
+    // 0.9.2 had one Strength. It becomes the day and the night strength. The value is kept.
+    {
+        std::vector<std::pair<std::string, std::string>> lines;
+        if (config_section("IndirectLighting", lines) && has_key(lines, "Strength") &&
+            !has_key(lines, SSIL_DEFS[SSIL_STRENGTH].key) && !has_key(lines, SSIL_DEFS[SSIL_STRENGTH_NIGHT].key))
+        {
+            for (const auto &[key, value] : lines)
+                if (_stricmp(key.c_str(), "Strength") == 0)
+                {
+                    config_set_text("IndirectLighting", SSIL_DEFS[SSIL_STRENGTH].key, value.c_str());
+                    config_set_text("IndirectLighting", SSIL_DEFS[SSIL_STRENGTH_NIGHT].key, value.c_str());
+                    config_remove_key("IndirectLighting", key.c_str());
+                    break;
+                }
+            dd_log(reshade::log::level::info,
+                   "acvfidelity.ini: [IndirectLighting] Strength moved to StrengthDay and StrengthNight");
+        }
+    }
+    // The earlier presets' Strength (night): the day value.
+    const float old_il_night[PRESETS] = {0, 2.8f, 2.3f, 2.0f};
     // 0.9.1 hid Max radius (256 px in every preset). A section that holds one of 0.9.1's presets exactly gets the
     // key and stays that preset. Any other section is reset to Fidelity II below, as for any missing key.
     {
@@ -337,7 +545,8 @@ void load_settings()
                         if (_stricmp(line.first.c_str(), SSIL_DEFS[i].key) == 0)
                             value = line.second.c_str();
                     char *end = nullptr;
-                    same = value != nullptr && std::fabs(strtod(value, &end) - SSIL_PRESET_VALUES[p][i]) < 1e-3;
+                    const float v = i == SSIL_STRENGTH_NIGHT ? old_il_night[p] : SSIL_PRESET_VALUES[p][i];
+                    same = value != nullptr && std::fabs(strtod(value, &end) - v) < 1e-3;
                 }
                 if (same)
                 {
@@ -346,6 +555,32 @@ void load_settings()
                     there = true;
                 }
             }
+        }
+    }
+    // Before 0.9.3's Directional sky light: a section that holds one of the earlier presets exactly moves to the same
+    // preset's Strength (night). Any other keeps its values.
+    if (before_dir)
+    {
+        auto value = [](const char *key) { return config_float("IndirectLighting", key, NAN); };
+        for (int p = 1; p < PRESETS; ++p)
+        {
+            bool same = true;
+            for (int i = 0; i < SSIL_PARAMS && same; ++i)
+            {
+                if (SSIL_DEFS[i].advanced)
+                    continue;
+                const float v = i == SSIL_STRENGTH_NIGHT ? old_il_night[p] : SSIL_PRESET_VALUES[p][i];
+                same = std::fabs(value(SSIL_DEFS[i].key) - v) < 1e-3f;
+            }
+            if (!same)
+                continue;
+            save_value("IndirectLighting", SSIL_DEFS[SSIL_STRENGTH_NIGHT], SSIL_PRESET_VALUES[p][SSIL_STRENGTH_NIGHT]);
+            char text[160];
+            snprintf(text, sizeof(text),
+                     "acvfidelity.ini: [IndirectLighting] moved to this version's %s (Strength (night) %.2f)",
+                     PRESET_NAMES[p], SSIL_PRESET_VALUES[p][SSIL_STRENGTH_NIGHT]);
+            dd_log(reshade::log::level::info, text);
+            break;
         }
     }
     check_section("IndirectLighting", keys_of(SSIL_DEFS, SSIL_PARAMS), {}, [] {
@@ -358,7 +593,85 @@ void load_settings()
         write_preset("ScreenSpaceReflectionsSurfaces", MAT_DEFS, &MAT_PRESET_VALUES[0][0], MAT_PARAMS,
                      MAT_DEFAULT_PRESET);
     });
-    check_section("ScreenSpaceReflectionsWater", keys_of(SSR_DEFS, SSR_PARAMS), {"ScreenSpaceReflections"}, [] {
+    // A [ScreenSpaceReflectionsWater] from before Environment update. 0.9.3 added Past view lifetime and Environment
+    // memory at 90 s and 300 s in every preset. Test builds had them as TuneViewFullAge + TuneViewFade and TuneHalfLife.
+    // Now the window also shows Environment update, the replace thresholds and the past view spacing, the hidden keys
+    // TuneBlend, TuneReplaceColor, TuneReplaceDistance, TuneViewAngle and TuneViewDistance before. The presets lower
+    // the two times to 45 s and 60 s. A missing key takes its hidden key's value, else the value every earlier preset
+    // had. A section that then holds one of the earlier presets exactly moves to the same preset of this version. Any
+    // other keeps its values. The hidden keys go.
+    {
+        const char *const SECTION = "ScreenSpaceReflectionsWater";
+        std::vector<std::pair<std::string, std::string>> lines;
+        if (config_section(SECTION, lines) && !has_key(lines, SSR_DEFS[SSR_ENV_UPDATE].key))
+        {
+            auto value = [&](const char *key, float before) {
+                const float v = config_float(SECTION, key, NAN);
+                return std::isfinite(v) ? v : before;
+            };
+            auto add = [&](int i, float v) {
+                if (!has_key(lines, SSR_DEFS[i].key))
+                    save_value(SECTION, SSR_DEFS[i], std::clamp(v, SSR_DEFS[i].min, SSR_DEFS[i].max));
+            };
+            // The value every earlier preset had, per fallback key. -1: not a fallback key.
+            float before[SSR_PARAMS];
+            std::fill(before, before + SSR_PARAMS, -1.0f);
+            before[SSR_PAST_VIEW_LIFE] = 90.0f;
+            before[SSR_ENV_MEMORY] = 300.0f;
+            before[SSR_ENV_UPDATE] = 0.5f;
+            before[SSR_REPLACE_COLOR] = 0.5f;
+            before[SSR_REPLACE_DISTANCE] = 0.25f;
+            before[SSR_PAST_VIEW_ANGLE] = 10.0f;
+            before[SSR_PAST_VIEW_DISTANCE] = 1.0f;
+            // A test build wrote the lifetime as two keys. A missing one is its default: 30 s full, 60 s fade.
+            add(SSR_PAST_VIEW_LIFE, value("TuneViewFullAge", 30.0f) + value("TuneViewFade", 60.0f));
+            add(SSR_ENV_MEMORY, value("TuneHalfLife", before[SSR_ENV_MEMORY]));
+            add(SSR_ENV_UPDATE, value("TuneBlend", before[SSR_ENV_UPDATE]));
+            add(SSR_REPLACE_COLOR, value("TuneReplaceColor", before[SSR_REPLACE_COLOR]));
+            add(SSR_REPLACE_DISTANCE, value("TuneReplaceDistance", before[SSR_REPLACE_DISTANCE]));
+            add(SSR_PAST_VIEW_ANGLE, value("TuneViewAngle", before[SSR_PAST_VIEW_ANGLE]));
+            add(SSR_PAST_VIEW_DISTANCE, value("TuneViewDistance", before[SSR_PAST_VIEW_DISTANCE]));
+            for (const char *old : {"TuneViewFullAge", "TuneViewFade", "TuneHalfLife", "TuneBlend", "TuneReplaceColor",
+                                    "TuneReplaceDistance", "TuneViewAngle", "TuneViewDistance"})
+                if (has_key(lines, old))
+                    config_remove_key(SECTION, old);
+            int match = PRESETS;
+            for (int p = 0; p < PRESETS && match == PRESETS; ++p)
+            {
+                bool same = true;
+                for (int i = 0; i < SSR_PARAMS && same; ++i)
+                {
+                    if (SSR_DEFS[i].advanced)
+                        continue;
+                    const float want = before[i] >= 0.0f ? before[i] : SSR_PRESET_VALUES[p][i];
+                    same = std::fabs(config_float(SECTION, SSR_DEFS[i].key, NAN) - want) <=
+                           1e-3f * std::max(1.0f, std::fabs(want));
+                }
+                if (same)
+                    match = p;
+            }
+            char text[224];
+            if (match < PRESETS)
+            {
+                save_value(SECTION, SSR_DEFS[SSR_PAST_VIEW_LIFE], SSR_PRESET_VALUES[match][SSR_PAST_VIEW_LIFE]);
+                save_value(SECTION, SSR_DEFS[SSR_ENV_MEMORY], SSR_PRESET_VALUES[match][SSR_ENV_MEMORY]);
+                snprintf(text, sizeof(text),
+                         "acvfidelity.ini: [ScreenSpaceReflectionsWater] moved to this version's %s (Past view "
+                         "lifetime %.0f s, Environment memory %.0f s)",
+                         PRESET_NAMES[match], SSR_PRESET_VALUES[match][SSR_PAST_VIEW_LIFE],
+                         SSR_PRESET_VALUES[match][SSR_ENV_MEMORY]);
+            }
+            else
+                snprintf(text, sizeof(text),
+                         "acvfidelity.ini: [ScreenSpaceReflectionsWater] environment fallback settings added. Other "
+                         "values kept");
+            dd_log(reshade::log::level::info, text);
+        }
+    }
+    std::vector<ini_key> water_keys = keys_of(SSR_DEFS, SSR_PARAMS);
+    for (const scene::water_tune_key &k : scene::WATER_TUNE_KEYS)
+        water_keys.push_back({k.key, k.min, k.max, false}); // hidden test keys, optional
+    check_section("ScreenSpaceReflectionsWater", water_keys, {"ScreenSpaceReflections"}, [] {
         write_preset("ScreenSpaceReflectionsWater", SSR_DEFS, &SSR_PRESET_VALUES[0][0], SSR_PARAMS, SSR_DEFAULT_PRESET);
     });
     for (int i = 0; i < LOD_VALUES; ++i)
@@ -381,9 +694,11 @@ void load_settings()
         g_streaming = std::isfinite(v) ? std::clamp(v, 1.0f, MAX_STREAM) : STREAM_PRESETS[2];
     }
     load_values("AmbientOcclusion", AO_DEFS, &AO_PRESET_VALUES[0][0], AO_PARAMS, AO_DEFAULT_PRESET, g_ao);
+    load_values("SkyAndAmbientLight", LIGHT_DEFS, &LIGHT_PRESET_VALUES[0][0], LIGHT_PARAMS, LIGHT_DEFAULT_PRESET,
+                g_light);
     load_values("ScreenSpaceReflectionsWater", SSR_DEFS, &SSR_PRESET_VALUES[0][0], SSR_PARAMS, SSR_DEFAULT_PRESET, g_ssr);
     // 0.9.0's Fidelity I-III water presets had Smoothing 0.73 / 0.77 / 0.80. 0.9.1 keeps the game's 0.70. An ini that
-    // holds one of those presets exactly moves to the same preset with the new value. Afterwards it matches, so this
+    // holds one of those presets exactly moves to the same preset with the new value. Afterward it matches. So this
     // happens once.
     {
         const float old_smoothing[PRESETS] = {0.70f, 0.73f, 0.77f, 0.80f};
@@ -417,7 +732,8 @@ void scene_set(bool enabled)
 {
     ssr2_set(enabled ? g_mat : MAT_PRESET_VALUES[0]);
     // Indirect lighting needs the bitmask. With Horizon-based AO it is off and its values are kept.
-    const bool ssil_on = enabled && g_ao[AO_METHOD] >= 0.5f && g_ssil[SSIL_STRENGTH] > 0.0f;
+    const bool ssil_on = enabled && g_ao[AO_METHOD] >= 0.5f &&
+                         (g_ssil[SSIL_STRENGTH] > 0.0f || g_ssil[SSIL_STRENGTH_NIGHT] > 0.0f);
     ssil_ao ao;
     ao.thickness = g_ao[AO_THICKNESS];
     ao.per_distance = g_ao[AO_THICK_PER_DIST];
@@ -426,6 +742,9 @@ void scene_set(bool enabled)
     ssil_set(enabled && g_ao[AO_METHOD] >= 0.5f ? g_ssil : SSIL_PRESET_VALUES[0], ao);
     // Specular occlusion comes from the indirect lighting's bitmask and rides on the Surfaces' edit of the lighting.
     ssil_set_spec(ssil_on && g_mat[MAT_STRENGTH] > 0.0f ? g_mat[MAT_SPEC_OCC] : 0.0f);
+    // The directional sky light moves the lighting's normal by the indirect lighting's open directions.
+    // With one direction a frame its sums swing with the slice's angle to the normal: 2 or more.
+    ssil_set_dir(ssil_on && g_ssil[SSIL_SLICES] >= 2.0f ? g_light[LIGHT_DIRECTIONAL] : 0.0f);
     sss_set(enabled ? g_sss : SSS_PRESET_VALUES[0]);
 }
 
@@ -460,6 +779,7 @@ void apply_all()
     {
         push_lod(g_lod);
         ao_set(g_ao);
+        light_set(g_ao, g_light);
         ssr_set(g_ssr);
         scene_set(true);
         return;
@@ -469,6 +789,7 @@ void apply_all()
     lod_fade_set(0.0f);
     grass_set_streaming(1.0f);
     ao_set(AO_PRESET_VALUES[0]);
+    light_set(AO_PRESET_VALUES[0], LIGHT_PRESET_VALUES[0]);
     ssr_set(SSR_PRESET_VALUES[0]);
     scene_set(false);
 }
@@ -638,8 +959,74 @@ int read_dlss_key()
     return key < 256 ? int(key) : 0;
 }
 
+// The environment fallback's hidden timing keys (scene::WATER_TUNE_KEYS), read once a second. An edit of
+// acvfidelity.ini takes effect without a restart. A missing key is the shipped value.
+void water_tune_read()
+{
+    for (int i = 0; i < scene::WATER_TUNE_COUNT; ++i)
+        scene::water_tune_set(i, config_float("ScreenSpaceReflectionsWater", scene::WATER_TUNE_KEYS[i].key,
+                                              scene::WATER_TUNE_KEYS[i].def));
+}
+
+#ifdef ACVF_TEST_COMMANDS
+// Test builds only: acvf_cmd.txt in the game folder, one command a line, taken and deleted once a second.
+//   set <hidden water key> <value>   writes the key to acvfidelity.ini (read back at once)
+//   shot <name>                      a ReShade screenshot with that postfix
+// Replies go to acvf_cmd_out.txt.
+void test_commands(effect_runtime *runtime)
+{
+    const std::wstring folder = game_folder();
+    const std::wstring in = folder + L"\\acvf_cmd.txt", out = folder + L"\\acvf_cmd_out.txt";
+    FILE *f = _wfopen(in.c_str(), L"rb");
+    if (f == nullptr)
+        return;
+    std::string text;
+    char buf[512];
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;)
+        text.append(buf, n);
+    fclose(f);
+    DeleteFileW(in.c_str());
+    FILE *o = _wfopen(out.c_str(), L"ab");
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);)
+    {
+        std::istringstream w(line);
+        std::string cmd, a;
+        float v = 0.0f;
+        w >> cmd >> a;
+        bool ok = false;
+        if (cmd == "set" && (w >> v))
+            for (const scene::water_tune_key &k : scene::WATER_TUNE_KEYS)
+                if (_stricmp(k.key, a.c_str()) == 0)
+                {
+                    config_set("ScreenSpaceReflectionsWater", k.key, std::clamp(v, k.min, k.max));
+                    water_tune_read();
+                    ok = true;
+                }
+        if (cmd == "shot" && !a.empty())
+        {
+            runtime->save_screenshot(a.c_str());
+            ok = true;
+        }
+        if (o != nullptr)
+            fprintf(o, "%s %s\n", ok ? "ok" : "unknown:", line.c_str());
+    }
+    if (o != nullptr)
+        fclose(o);
+}
+#endif
+
 void on_present(effect_runtime *runtime)
 {
+    static int tune_frames = 0;
+    if (++tune_frames >= 60)
+    {
+        tune_frames = 0;
+        water_tune_read();
+#ifdef ACVF_TEST_COMMANDS
+        test_commands(runtime);
+#endif
+    }
     static bool overlay_was_open = true;
     if (overlay_was_open && !g_overlay_open)
         g_dlss_key = read_dlss_key();
@@ -850,10 +1237,21 @@ const char *mat_inactive_note(int i, const float *values)
 {
     if (i != MAT_SPEC_OCC)
         return nullptr;
-    if (g_ao[AO_METHOD] < 0.5f || g_ssil[SSIL_STRENGTH] <= 0.0f)
+    if (g_ao[AO_METHOD] < 0.5f || (g_ssil[SSIL_STRENGTH] <= 0.0f && g_ssil[SSIL_STRENGTH_NIGHT] <= 0.0f))
         return "Needs indirect lighting and the Visibility bitmask AO method.";
     if (values[MAT_STRENGTH] <= 0.0f)
         return "Needs Strength above 0.";
+    return nullptr;
+}
+
+// Sky and ambient light: the directional sky light needs the indirect lighting (its bitmask).
+const char *light_inactive_note(int i)
+{
+    if (i == LIGHT_DIRECTIONAL &&
+        (g_ao[AO_METHOD] < 0.5f || (g_ssil[SSIL_STRENGTH] <= 0.0f && g_ssil[SSIL_STRENGTH_NIGHT] <= 0.0f)))
+        return "Needs indirect lighting and the Visibility bitmask AO method.";
+    if (i == LIGHT_DIRECTIONAL && g_ssil[SSIL_SLICES] < 2.0f)
+        return "Needs 2 or more Directions in indirect lighting.";
     return nullptr;
 }
 
@@ -899,6 +1297,7 @@ bool tuning_section(const char *title, const char *section, const param_def *def
                                : defs == SSR_DEFS ? ssr_inactive_note(i, values)
                                : defs == MAT_DEFS ? mat_inactive_note(i, values)
                                : defs == SSS_DEFS ? sss_inactive_note(i, values)
+                               : defs == LIGHT_DEFS ? light_inactive_note(i)
                                : section_off      ? SSIL_NEEDS_BITMASK
                                                   : nullptr;
         ImGui::BeginDisabled(inactive != nullptr);
@@ -910,8 +1309,9 @@ bool tuning_section(const char *title, const char *section, const param_def *def
             name = values[i] < 0.625f ? "Half" : values[i] < 0.875f ? "Three quarters" : "Full";
         if (name == nullptr)
             name = ao_value_name(def, values[i]);
-        // Indirect lighting's strength goes down to 0.1 on the slider. 0 (off) is the Game preset.
-        const float low = defs == SSIL_DEFS && i == SSIL_STRENGTH && values[i] > 0.0f ? 0.1f : def.min;
+        // Indirect lighting's strengths go down to 0.1 on the slider. 0 (off) is the Game preset.
+        const float low =
+            defs == SSIL_DEFS && (i == SSIL_STRENGTH || i == SSIL_STRENGTH_NIGHT) && values[i] > 0.0f ? 0.1f : def.min;
         ImGui::SliderFloat(def.label, &values[i], low, def.max, name != nullptr ? name : def.format, flags);
         if (def.integer)
             values[i] = std::round(values[i]);
@@ -953,6 +1353,17 @@ void ao_section()
                        AO_PARAMS, g_ao, AO_ORDER))
     {
         ao_set(g_ao);
+        light_set(g_ao, g_light);
+        scene_set(true);
+    }
+}
+
+void light_section()
+{
+    if (tuning_section("Sky and ambient light", "SkyAndAmbientLight", LIGHT_DEFS, &LIGHT_PRESET_VALUES[0][0],
+                       LIGHT_PARAMS, g_light, nullptr))
+    {
+        light_set(g_ao, g_light);
         scene_set(true);
     }
 }
@@ -1014,7 +1425,7 @@ void draw_status()
     else if (lod_control_categories() && !lod_control_grass())
         text = "Grass distance: waiting for the game world.";
     else
-        text = "Running: level of detail, AO, indirect lighting, shadows and reflections.";
+        text = "Running: level of detail, AO, lighting, shadows and reflections.";
     if (warning)
         ImGui::PushStyleColor(ImGuiCol_Text, WARNING_COLOR);
     ImGui::TextUnformatted(text.c_str());
@@ -1028,6 +1439,7 @@ void draw_status()
 void global_preset()
 {
     const int sections[] = {lod_preset(), preset_of(g_ao, &AO_PRESET_VALUES[0][0], AO_PARAMS),
+                            preset_of(g_light, &LIGHT_PRESET_VALUES[0][0], LIGHT_PARAMS),
                             preset_of(g_ssr, &SSR_PRESET_VALUES[0][0], SSR_PARAMS),
                             preset_of(g_mat, &MAT_PRESET_VALUES[0][0], MAT_PARAMS),
                             preset_of(g_ssil, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS),
@@ -1044,16 +1456,19 @@ void global_preset()
             {
                 lod_apply_preset(p);
                 std::copy(AO_PRESET_VALUES[p], AO_PRESET_VALUES[p] + AO_PARAMS, g_ao);
+                std::copy(LIGHT_PRESET_VALUES[p], LIGHT_PRESET_VALUES[p] + LIGHT_PARAMS, g_light);
                 std::copy(SSR_PRESET_VALUES[p], SSR_PRESET_VALUES[p] + SSR_PARAMS, g_ssr);
                 std::copy(MAT_PRESET_VALUES[p], MAT_PRESET_VALUES[p] + MAT_PARAMS, g_mat);
                 std::copy(SSIL_PRESET_VALUES[p], SSIL_PRESET_VALUES[p] + SSIL_PARAMS, g_ssil);
                 std::copy(SSS_PRESET_VALUES[p], SSS_PRESET_VALUES[p] + SSS_PARAMS, g_sss);
                 save_section("AmbientOcclusion", AO_DEFS, g_ao, AO_PARAMS);
+                save_section("SkyAndAmbientLight", LIGHT_DEFS, g_light, LIGHT_PARAMS);
                 save_section("IndirectLighting", SSIL_DEFS, g_ssil, SSIL_PARAMS);
                 save_section("ScreenSpaceShadows", SSS_DEFS, g_sss, SSS_PARAMS);
                 save_section("ScreenSpaceReflectionsSurfaces", MAT_DEFS, g_mat, MAT_PARAMS);
                 save_section("ScreenSpaceReflectionsWater", SSR_DEFS, g_ssr, SSR_PARAMS);
                 ao_set(g_ao);
+                light_set(g_ao, g_light);
                 ssr_set(g_ssr);
                 scene_set(true);
                 char text[64];
@@ -1090,6 +1505,8 @@ void draw_window(effect_runtime *runtime)
     ImGui::Spacing();
     ao_section();
     ImGui::Spacing();
+    light_section();
+    ImGui::Spacing();
     indirect_section();
     ImGui::Spacing();
     shadows_section();
@@ -1101,11 +1518,12 @@ void draw_window(effect_runtime *runtime)
 
 }
 
-// ReShade's Generic Depth add-on copies the game's depth buffer on ReShade's own command list every frame. During
-// a fast travel or a load the game reuses that memory while the buffer still exists. The copy then faults the GPU
-// and the game closes, even with no other add-on. With copies before clear operations at full (2) it copies on the
-// game's own command lists, where the buffer is still valid. It reads the setting when the device is made, after
-// add-ons load. So it is set here when Generic Depth is on. ACV Fidelity doesn't need it. Turning it off works too.
+// ReShade's Generic Depth add-on copies the game's depth buffer on ReShade's own command list every frame. During a
+// fast travel or a load the game reuses that memory while the buffer still exists. The copy then faults the GPU and the
+// game closes. It happens even when no other add-on is loaded. With copies before clear operations at full (2) it
+// copies on the game's own command lists. The buffer is still valid there. It reads the setting when the device is
+// made, after add-ons load. So it is set here when Generic Depth is on. ACV Fidelity doesn't need it. Turning it off
+// works too.
 void guard_generic_depth()
 {
     char disabled[2048] = {};
@@ -1132,6 +1550,8 @@ void guard_generic_depth()
              mode);
     dd_log(reshade::log::level::warning, text);
 }
+
+bool g_raise_limits = true; // RaiseLimits at load
 } // namespace
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
@@ -1142,12 +1562,13 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         if (!reshade::register_addon(module))
             return FALSE;
         load_settings();
+        g_raise_limits = config_float("LevelOfDetail", "RaiseLimits", 1.0f) != 0.0f;
         diagnostics_start(config_float("Diagnostics", "Debug", 0.0f) != 0.0f);
         log_start();
-        // The game's object lists and pools, before the game creates its device. Sized for the window's maxima,
-        // since the sliders change live. RaiseLimits=0 keeps the game's own. SeparateObjectMemory=0 leaves the
+        // The game's object lists and pools, before the game creates its device. Sized for the window's maxima.
+        // The sliders change live. RaiseLimits=0 keeps the game's own. SeparateObjectMemory=0 leaves the
         // object records in the game's frame memory.
-        if (config_float("LevelOfDetail", "RaiseLimits", 1.0f) != 0.0f)
+        if (g_raise_limits)
         {
             lod_lists_install(lod_lists_capacity_for(MAX_DISTANCE, MAX_CATEGORY));
             lod_lists_install_pools();
@@ -1159,12 +1580,13 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         else
             dd_log(reshade::log::level::info, "LOD lists: RaiseLimits=0, the game's own limits");
         {
-            char text[360];
+            char text[400];
             snprintf(text, sizeof(text),
                      "settings: detail distance %.2fx, objects %.2fx, foliage %.2fx, clutter %.2fx, grass %.2fx, AO %s, "
-                     "reflections %s, surfaces %s, indirect lighting %s, shadows %s",
+                     "sky and ambient light %s, reflections %s, surfaces %s, indirect lighting %s, shadows %s",
                      g_lod[0], g_lod[1 + LOD_OBJECTS], g_lod[1 + LOD_FOLIAGE], g_lod[1 + LOD_CLUTTER], g_lod[LOD_GRASS],
                      PRESET_NAMES[preset_of(g_ao, &AO_PRESET_VALUES[0][0], AO_PARAMS)],
+                     PRESET_NAMES[preset_of(g_light, &LIGHT_PRESET_VALUES[0][0], LIGHT_PARAMS)],
                      PRESET_NAMES[preset_of(g_ssr, &SSR_PRESET_VALUES[0][0], SSR_PARAMS)],
                      PRESET_NAMES[preset_of(g_mat, &MAT_PRESET_VALUES[0][0], MAT_PARAMS)],
                      PRESET_NAMES[preset_of(g_ssil, &SSIL_PRESET_VALUES[0][0], SSIL_PARAMS)],
@@ -1177,6 +1599,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         reshade::register_event<reshade::addon_event::reshade_overlay>(on_overlay_draw);
         reshade::register_event<reshade::addon_event::reshade_present>(on_present);
         ao_set(g_ao);
+        light_set(g_ao, g_light);
         ao_register();
         ssr_set(g_ssr);
         ssr_register();
@@ -1188,7 +1611,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         ssil_register();
         sss_register();
         // The instance stream only matters while the lists are raised (lod_lists.h).
-        if (config_float("LevelOfDetail", "RaiseLimits", 1.0f) != 0.0f)
+        if (g_raise_limits)
             lod_stream_register();
         scene_set(true);
         if (!g_enabled)
@@ -1199,8 +1622,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         // Unloaded while the game keeps running. Give it its own factor back.
         lod_control_shutdown();
         lod_lists_remove();
-        // The vtable hook goes even at process exit: the hook's code leaves with this module.
-        if (config_float("LevelOfDetail", "RaiseLimits", 1.0f) != 0.0f)
+        // The vtable hook goes even at process exit: the hook's code leaves with this module. RaiseLimits as read at
+        // load: an edit since then must not leave the hook in place.
+        if (g_raise_limits)
             lod_stream_unregister(reserved == nullptr);
         // At process exit the threads are already gone. Only a real unload shuts the modules down.
         if (reserved == nullptr)
@@ -1210,6 +1634,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             scene::unregister_events();
             scene_state::unregister_events();
             ao_unregister();
+            log_stop();
         }
         reshade::unregister_addon(module);
         break;

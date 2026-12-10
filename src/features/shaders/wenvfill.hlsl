@@ -3,7 +3,7 @@
 // takes the color of the map along its ray for the rest. The ray P + R s is marched over the map's distance field
 // (24 log-spaced s, then the bisections) to the first point at or past the stored surface in its own direction from the
 // camera. It is accepted within the relative tolerance, with the coverage there as confidence.
-// out = o0 + I (rgb c (1 - f), c (1 - f)), f = alpha / I, c = coverage x strength. o1 stays, so a miss stays a miss
+// out = o0 + I (rgb c (1 - f), c (1 - f)), f = alpha / I, c = coverage x strength. o1 stays. So a miss stays a miss
 // for the resolve's history. Hit colors stay. Texels not written keep the trace's bytes: our output starts as a copy
 // of o0. The march starts at Q = P - A, A the map's center from the gather's state. P2.w sets the bisections (0: 4),
 // P3.y the coverage that counts as full confidence (0: confidence = coverage).
@@ -96,25 +96,35 @@ float env_march(float3 Q, float3 R, float cmin, float tol, uint bisect, out floa
         prev = s;
     }
     float result = 0.0;
-    [loop] for (uint k = 0; k < bisect; ++k)
+    if (found) // without a crossing there is nothing to refine: confidence 0
     {
-        const float mid = 0.5 * (lo + hi);
-        const float3 X = Q + R * mid;
+        [loop] for (uint k = 0; k < bisect; ++k)
+        {
+            const float mid = 0.5 * (lo + hi);
+            const float3 X = Q + R * mid;
+            const float r = length(X);
+            const float cov = env_at(X / r, d, c, sc);
+            if (cov > cmin && r >= d)
+                hi = mid;
+            else
+                lo = mid;
+        }
+        const float3 X = Q + R * hi;
         const float r = length(X);
         const float cov = env_at(X / r, d, c, sc);
-        if (cov > cmin && r >= d)
-            hi = mid;
-        else
-            lo = mid;
-    }
-    const float3 X = Q + R * hi;
-    const float r = length(X);
-    const float cov = env_at(X / r, d, c, sc);
-    if (found && abs(r - d) <= tol * max(d, 1e-3))
-    {
-        rgb = c;
-        scale = sc;
-        result = saturate(cov);
+        // The last point in front must sit at the same stored surface. Otherwise the ray slipped behind an outline as
+        // seen from the map's center (a depth jump). That is no crossing as seen from the water point.
+        float dl, scl;
+        float3 cl;
+        const float3 Xl = Q + R * lo;
+        const float rl = length(Xl);
+        const bool near_lo = env_at(Xl / max(rl, 1e-6), dl, cl, scl) > cmin && abs(rl - dl) <= tol * max(dl, 1e-3);
+        if (near_lo && abs(r - d) <= tol * max(d, 1e-3))
+        {
+            rgb = c;
+            scale = sc;
+            result = saturate(cov);
+        }
     }
     return result;
 }

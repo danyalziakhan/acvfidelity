@@ -48,6 +48,11 @@ target_include_directories(acvfidelity PRIVATE
     deps/imgui)
 target_link_libraries(acvfidelity PRIVATE dxgi shell32 version)
 target_compile_definitions(acvfidelity PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+# Test builds only: acvf_cmd.txt in the game folder sets hidden water keys and takes screenshots (main.cpp).
+option(ACVF_TEST_COMMANDS "Read test commands from acvf_cmd.txt" OFF)
+if(ACVF_TEST_COMMANDS)
+    target_compile_definitions(acvfidelity PRIVATE ACVF_TEST_COMMANDS)
+endif()
 target_compile_options(acvfidelity PRIVATE /W3 /utf-8)
 set_target_properties(acvfidelity PROPERTIES SUFFIX ".addon64" INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 
@@ -65,7 +70,7 @@ set(SHADER_OUT ${CMAKE_CURRENT_BINARY_DIR}/generated/shaders)
 set(SHADER_HEADERS)
 foreach(entry IN ITEMS scene:CSSetup scene:CSPrepare scene:CSDepthHalf scene:CSPyramidDown scene:CSCapture
         scene:CSCaptureDown scene:CSTemporal ssr2:CSTrace ssr2:CSSpatial ssr2:CSUpsample
-        ssil:SSILTrace ssil:SSILTemporal ssil:SSILSpatial ssil:SSILFinal ssil:SSILSpec
+        ssil:SSILTrace ssil:SSILTemporal ssil:SSILSpatial ssil:SSILFinal ssil:SSILSpec ssil:SSILTraceDir ssil:SSILDir
         sss:SSSPrep sss:SSSContact sss:SSSFinal wpyr:CSWaterHiZ0 wpyr:CSWaterHiZDown
         wenv:CSEnvGather wray:CSRayInfo wenvfill:CSEnvFill
         wmv:CSMVDecide wmv:CSMVCapture wmv:CSMVFill)
@@ -76,6 +81,7 @@ foreach(entry IN ITEMS scene:CSSetup scene:CSPrepare scene:CSDepthHalf scene:CSP
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUT}
         COMMAND ${FXC} /nologo /WX /O3 /T cs_5_1 /E ${name} /Vn ${name} /Fh ${SHADER_OUT}/${name}.h ${SHADER_DIR}/${file}.hlsl
         DEPENDS ${SHADER_DIR}/${file}.hlsl ${SHADER_DIR}/common.hlsli ${SHADER_DIR}/sss_list.hlsli
+                ${SHADER_DIR}/ssil_trace.hlsli
         VERBATIM)
     list(APPEND SHADER_HEADERS ${SHADER_OUT}/${name}.h)
 endforeach()

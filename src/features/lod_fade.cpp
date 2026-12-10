@@ -73,7 +73,7 @@ void lod_fade_frame()
     // The first component found holds the game's own values.
     if (g_game_fade < 0.0f)
         g_game_fade = fade;
-    // At 0 the game's own value stays. Only a value we wrote is put back, so the game may change it freely.
+    // At 0 the game's own value stays. Only a value we wrote is put back. So the game may change it freely.
     if (g_fade > 0.0f)
     {
         if (fade != g_fade)

@@ -1,7 +1,6 @@
-// The add-on's own log is acvfidelity.log next to the game's exe. It starts
-// fresh each session and is flushed line by line. A crash keeps everything
-// written before it. Warnings and errors also go to ReShade's log and show in
-// its Log tab.
+// The add-on's own log is acvfidelity.log next to the game's exe. It starts fresh each session and is flushed line by
+// line. A crash keeps everything written before it. Warnings and errors also go to ReShade's log and show in its Log
+// tab.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -87,9 +86,8 @@ static std::string acf_value(const std::string &text, const char *key)
     return end == std::string::npos ? std::string() : text.substr(at + 1, end - at - 1);
 }
 
-// The game's exe carries no version. A Steam copy has its build number in the
-// app manifest next to the library's common folder. Any other copy logs the
-// exe's date instead, Ubisoft Connect's included. Only files are read.
+// The game's exe carries no version. A Steam copy has its build number in the app manifest next to the library's common
+// folder. Any other copy logs the exe's date instead, Ubisoft Connect's included. Only files are read.
 static std::string game_build()
 {
     wchar_t exe[MAX_PATH] = L"";
@@ -135,8 +133,9 @@ static std::string game_build()
     return text;
 }
 
-// What a bug report needs first: the versions and the game settings that
-// change what the add-on does.
+// What a bug report needs first: the versions and the game settings that change what the add-on does.
+static void *g_handler = nullptr; // the access violation handler (log_start)
+
 void log_start()
 {
     HMODULE self = nullptr;
@@ -152,7 +151,7 @@ void log_start()
                        version(reshade::internal::get_reshade_module_handle()) + ", game " + game_build() + " at " +
                        module_path(nullptr);
     dd_log(reshade::log::level::info, text.c_str());
-    AddVectoredExceptionHandler(0, on_exception);
+    g_handler = AddVectoredExceptionHandler(0, on_exception);
     log_modules();
 
     // The settings file the game will start with.
@@ -193,10 +192,9 @@ static std::string where(DWORD64 address)
     return text;
 }
 
-// The game's own crash handler ends the process without a word in our log.
-// So access violations are logged where they happen. The line has the module,
-// the offset and the call stack. A game can also raise and handle one on purpose.
-// That is why the count is capped and the line says "if the game crashed".
+// The game's own crash handler ends the process without a word in our log. So access violations are logged where they
+// happen. The line has the module, the offset and the call stack. A game can also raise and handle one on purpose. That
+// is why the count is capped and the line says "if the game crashed".
 static LONG CALLBACK on_exception(EXCEPTION_POINTERS *info)
 {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
@@ -236,8 +234,8 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *info)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// Logs every module loaded from the game's folder and its version. Mods live
-// there. Another mod that changes the LOD is the first thing to rule out.
+// Logs every module loaded from the game's folder and its version. Mods live there. Another mod that changes the LOD is
+// the first thing to rule out.
 static void log_modules()
 {
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -295,4 +293,11 @@ void dd_log(reshade::log::level level, const char *message)
                 now.wMilliseconds, GetCurrentThreadId(), tag, text);
         fflush(file);
     }
+}
+
+void log_stop()
+{
+    if (g_handler != nullptr)
+        RemoveVectoredExceptionHandler(g_handler);
+    g_handler = nullptr;
 }

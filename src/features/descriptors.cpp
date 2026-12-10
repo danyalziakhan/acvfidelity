@@ -10,9 +10,8 @@ using namespace reshade::api;
 
 namespace
 {
-// The heaps a thread used last. Writes come in long runs, and a copy reads one
-// heap and writes another. So a handful of entries skips the lookup and its
-// lock nearly every time.
+// The heaps a thread used last. Writes come in long runs, and a copy reads one heap and writes another. So a handful of
+// entries skips the lookup and its lock nearly every time.
 struct heap_cache
 {
     struct line
@@ -80,8 +79,7 @@ descriptor_tracker::entry *descriptor_tracker::heap_data::slot(uint32_t offset)
     entry *chunk = chunks[index].load(std::memory_order_acquire);
     if (chunk == nullptr)
     {
-        // Two threads may get here at once. The one that loses throws its
-        // chunk away and uses the winner's.
+        // Two threads may get here at once. The one that loses throws its chunk away and uses the winner's.
         entry *fresh = new entry[CHUNK]();
         if (chunks[index].compare_exchange_strong(chunk, fresh, std::memory_order_acq_rel))
             chunk = fresh;
@@ -232,8 +230,7 @@ bool descriptor_tracker::on_copy(device *device, uint32_t count, const descripto
         const heap_data *from = tracker->find_heap(src_heap.handle);
         heap_data *to = tracker->heap(dst_heap.handle);
 
-        // A run at a time: as far as both the source and the target stay in
-        // one chunk each.
+        // A run at a time: as far as both the source and the target stay in one chunk each.
         for (uint32_t k = 0; k < copy.count;)
         {
             const uint32_t run = std::min({copy.count - k, CHUNK - ((src + k) & (CHUNK - 1)),

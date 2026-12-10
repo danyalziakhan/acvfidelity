@@ -23,17 +23,17 @@
 // shifts right by 2.
 //
 // The cluster ranges: ACValhalla.exe+0x92CD50 (B8 00 40 00 00 C3, mov eax, 0x4000; ret) has 9 calls. 8 are in the
-// same constructor. The 9th (0x4277DF4) is the C runtime's _set_fmode(_get_startup_file_mode()) (0x4000 = _O_TEXT,
-// the linker folded the two functions), so again the calls are patched, never the function. Raised: FDC8 +0x468
+// same constructor. The 9th (0x4277DF4) is the C runtime's _set_fmode(_get_startup_file_mode()) (0x4000 = _O_TEXT).
+// The linker folded the two functions. So again the calls are patched, never the function. Raised: FDC8 +0x468
 // (CPU, 16 B, 2 x the value: 0x16F32CE), its GPU copy C +0xBF8 (2x: 0x16F34EC), the 2B77 prefix list D +0xD38 (8 B,
 // 4x: 0x16F35C0) and the 4D3B block table E +0xE38 (8 B, 16x: 0x16F36E7), all by the same factor. The CPU appends
-// and the upload 0x85B860 have no bound check, so past the capacity they would write past the array. Lists +8,
+// and the upload 0x85B860 have no bound check. So past the capacity they would write past the array. Lists +8,
 // +0x120, +0x238 and +0x350 keep the game's 0x4000.
 //
 // The CPU slot pools: the owner constructor 0x8E1190 passes each pool's capacity as an immediate (mov edx, N) to the
 // pool constructor, 0x8E61B0 for the batch pool and 0x8DB5B0 for the others. The pool sizes its storage from it in
 // pages of 4,096 slots, reserved to the next power of two and committed up to the high-water mark. Every slot
-// reference stores a 32-bit slot, and the tightest byte offset is the batch pool's at 44.7 M slots. No pool slot
+// reference stores a 32-bit slot. The tightest byte offset is the batch pool's at 44.7 M slots. No pool slot
 // reaches the GPU.
 
 #define WIN32_LEAN_AND_MEAN
@@ -320,8 +320,8 @@ void range_note(uintptr_t o)
 }
 
 // The live pass capacity (lod_stream_core.h). The pass lists +0x18B8 / +0x1BF8 keep their buffers at the startup
-// size; their capacity field [list+0x40], each pass object's budget [pass+0x44] (P x its factor: 0x171DA00 declares
-// 9969's U1 / U2 from it each frame, so the own memory follows) and the per-frame pass users (4 P) take the live P.
+// size. Their capacity field [list+0x40], each pass object's budget [pass+0x44] (P x its factor) and the per-frame pass
+// users (4 P) take the live P. 0x171DA00 declares 9969's U1 / U2 from the budget each frame. So the own memory follows.
 pass_policy g_policy(0);
 bool g_pass_live = false;
 uint32_t g_pass_now = 0;     // P written, 0 before the first write
@@ -393,7 +393,7 @@ void pass_apply(uint32_t n, const char *why)
            text);
 }
 
-// The constructor may still be running when its first call is seen, so a mismatch is read again for ARM_FRAMES
+// The constructor may still be running when its first call is seen. So a mismatch is read again for ARM_FRAMES
 // frames before the game's limits are kept.
 const uint64_t ARM_FRAMES = 300;
 uint64_t g_arm_since = 0;
@@ -451,7 +451,7 @@ uint32_t pass_capacity_for(uint32_t capacity)
     return std::clamp<uint32_t>(std::max(want, capacity >> 2), GAME_CAPACITY >> 2, 0x100000);
 }
 
-// The cluster-range value: FDC8 holds 2 x it. Its appends have no bound check, so it gets 4 x the peak at the
+// The cluster-range value: FDC8 holds 2 x it. Its appends have no bound check. So it gets 4 x the peak at the
 // window's maxima (13,771 entries), the smallest multiple of the game's 0x4000 that gives it.
 uint32_t range_unit_for()
 {
@@ -933,7 +933,7 @@ bool install_at(uint8_t *base, uint32_t capacity, uint32_t pass_capacity, uint32
         return false;
     }
     build_stubs();
-    // At add-on load the game has not started rendering, so no thread runs these calls while they change.
+    // At add-on load the game has not started rendering. So no thread runs these calls while they change.
     for (int k = 0; k < SITE_COUNT; ++k)
     {
         memcpy(&g_original[k], g_site[k] + 1, 4);
@@ -963,7 +963,7 @@ uint32_t lod_lists_capacity_for(float max_detail, float max_category)
 {
     // The peak of list H at Fidelity III (detail 2.5x times objects and foliage 3x = 7.5) at a dense ruin seen from
     // above. Demand grows with the distance product to the power 1.5. Twice that, rounded up to 256 Ki (a multiple
-    // of 4, since cap / 4 is used).
+    // of 4: cap / 4 is used).
     const double d = std::max(1.0, double(max_detail) * double(max_category));
     const double demand = 560909.0 * std::pow(d / 7.5, 1.5);
     const double want = 2.0 * demand;
@@ -1057,7 +1057,7 @@ void lod_lists_remove()
     g_pools_installed = false;
     if (!g_installed)
         return;
-    // The per-frame users go back to the game's value. Buffers stay as large as they were, which is always safe.
+    // The per-frame users go back to the game's value. Buffers stay as large as they were. That is always safe.
     for (int k = SITE_COUNT - 1; k >= 0; --k)
         write_rel(g_site[k], g_original[k]);
     if (g_range_installed)

@@ -54,8 +54,8 @@ namespace scene
 namespace
 {
 
-// Our shader-visible heap, used in SLICES frame slices round robin. The GPU is never more than a few frames behind,
-// so a slice is free again when its turn comes.
+// Our shader-visible heap, used in SLICES frame slices round robin. The GPU is never more than a few frames behind.
+// So a slice is free again when its turn comes.
 const uint32_t OUR_SIZE = 32768, SLICES = 4, SLICE = OUR_SIZE / SLICES;
 const uint32_t FLAG_FIRST = 1, FLAG_EXPOSURE = 2, FLAG_CAPTURE = 4, FLAG_MOTION = 32, FLAG_GLOSS = 512;
 // The game's AO history pass reads its motion vectors at space-4 t4. See decode_motion in shaders/common.hlsli.
@@ -247,6 +247,7 @@ struct lighting_layout
     uint32_t slot14 = 0, slot15 = 0;
     long slot12 = -1;     // t12, specular occlusion, output slot 2. -1 when the table does not reach it.
     long slot_sss = -1;   // t4, sun occlusion, output slot 3. Same rule.
+    long slot_dir = -1;   // t11, the directional sky light's offset, output slot 4. Same rule.
     long slot_gloss = -1; // its u0, our gloss UAV. -1 when the table has no u0.
     std::vector<table_param> tables;
     uint32_t copy_size = 0; // CBV/SRV/UAV slots of all tables together
@@ -274,7 +275,7 @@ where find_srv(const std::vector<param_rec> &params, uint32_t space, uint32_t re
     return w;
 }
 
-lighting_layout analyse(uint64_t layout)
+lighting_layout analyze(uint64_t layout)
 {
     {
         std::lock_guard lock(g_analysis_lock);
@@ -330,6 +331,9 @@ lighting_layout analyse(uint64_t layout)
         const where sun = find_srv(params, 2, LIGHT_SSS_REGISTER);
         if (sun.table && sun.param == a.param)
             l.slot_sss = long(sun.offset);
+        const where bent = find_srv(params, 2, LIGHT_DIR_OCC_REGISTER);
+        if (bent.table && bent.param == a.param)
+            l.slot_dir = long(bent.offset);
         for (const range_rec &r : params[size_t(a.param)].ranges)
             if (r.type == descriptor_type::unordered_access_view && r.space == 2 && r.reg <= LIGHT_SSR2_GLOSS_UAV &&
                 (r.count == UINT32_MAX || LIGHT_SSR2_GLOSS_UAV - r.reg < r.count))
@@ -508,7 +512,7 @@ std::mutex g_pipelines_lock;
 std::unordered_map<const void *, ID3D12PipelineState *> g_pipelines;
 ID3D12Resource *g_camera = nullptr; // 32 float4
 std::vector<pass_fn> g_passes;
-texture *g_outputs[4] = {}; // t14, t15, t12, t4
+texture *g_outputs[5] = {}; // t14, t15, t12, t4, t11
 
 texture g_depth[2], g_normals, g_pyramid, g_capture, g_motion;
 // The lighting's final gloss in x and a 1 in y where a patched variant drew. The lighting writes g_gloss[run & 1]
@@ -764,7 +768,7 @@ void drop_texture(texture &t)
 {
     if (t.res == nullptr)
         return;
-    // Its size and format stay, so a view of it is a typed null view until make_texture makes it again.
+    // Its size and format stay. So a view of it is a typed null view until make_texture makes it again.
     g_retire.retire(t.res, g_present.load());
     t.res = nullptr;
 }
@@ -802,7 +806,7 @@ void add_pass(pass_fn fn)
 
 void set_output(uint32_t slot, texture *t)
 {
-    if (slot < 4)
+    if (slot < 5)
         g_outputs[slot] = t;
 }
 
@@ -977,8 +981,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu(uint64_t heap, uint32_t offset, bool &shade
 }
 
 // The copy source of a game descriptor in a table slot. First the CPU-only slot where the game created it, if it
-// still holds it. Else the slot in the game's shader-visible heap, which is what the GPU reads. D3D12 asks for
-// CPU-only sources but desktop drivers copy from either.
+// still holds it. Else the slot in the game's shader-visible heap. That is what the GPU reads. D3D12 asks
+// for CPU-only sources but desktop drivers copy from either.
 D3D12_CPU_DESCRIPTOR_HANDLE game_slot(descriptor_heap heap, uint32_t offset)
 {
     const descriptor_tracker *tracker = descriptor_tracker::of(g_device);
@@ -1061,9 +1065,9 @@ bool make_objects()
     log_once(text, false);
     if (!g_retire.init(g_native))
         log_once("the completion marker could not be made. Replaced textures are kept until the game ends", false);
-    // Every pipeline of this file now, once, instead of in the frame that first needs it (a switch to Fidelity III
-    // made the past views' three on its first water frame, on the render thread). A failure turns the hook off, as
-    // it would have at first use.
+    // Every pipeline of this file now, once, instead of in the frame that first needs it. Otherwise a switch to
+    // Fidelity III makes the past views' three on the render thread at its first water frame. A failure turns the hook
+    // off as it would at first use.
     const std::pair<const void *, size_t> shaders[] = {
         {CSSetup, sizeof(CSSetup)},         {CSPrepare, sizeof(CSPrepare)},       {CSDepthHalf, sizeof(CSDepthHalf)},
         {CSPyramidDown, sizeof(CSPyramidDown)}, {CSCapture, sizeof(CSCapture)},   {CSCaptureDown, sizeof(CSCaptureDown)},
@@ -1085,8 +1089,8 @@ struct readable_input
 
 // Runs the shared passes and every registered pass once a frame at a scene-lighting draw. False when nothing ran.
 // ---------------------------------------------------------------- foliage thickness (ao.cpp), part 1
-// The G-buffer's albedo as the lighting read it, kept for the AO pass of the next frame: the AO runs before the
-// lighting, so this frame's descriptor is not known there yet. The descriptor is copied into a CPU-only heap of ours
+// The G-buffer's albedo as the lighting read it, kept for the AO pass of the next frame. The AO runs before the
+// lighting. So this frame's descriptor is not known there yet. The descriptor is copied into a CPU-only heap of ours
 // and its texture is held (AddRef) while that descriptor names it. A texture the game replaced is let go some frames
 // later. Under g_record_lock.
 ID3D12DescriptorHeap *g_fl_cpu = nullptr;
@@ -1156,7 +1160,7 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
         log_once("the lighting's view constants could not be read");
         return false;
     }
-    // The sun's constants. Only the screen-space shadows read them, so a miss is not an error.
+    // The sun's constants. Only the screen-space shadows read them. So a miss is not an error.
     g_cb4 = 0;
     if (l.cb4.param >= 0 && uint32_t(l.cb4.param) < root.param_count)
     {
@@ -1235,7 +1239,7 @@ bool run(command_list *cmd, list_state &ls, const scene_state::root_state &root,
         log_once("the depth buffer's size is not known");
         return false;
     }
-    // The patched lighting reads our texture with its albedo uv, so both must have one size.
+    // The patched lighting reads our texture with its albedo uv. So both must have one size.
     if (albedo_w != width || albedo_h != height)
     {
         char text[160];
@@ -1543,9 +1547,14 @@ bool use_our_tables(command_list *cmd, list_state &ls, const scene_state::root_s
                 g_native->CreateUnorderedAccessView(g_gloss_now->res, nullptr, &d, at);
             }
             else if (long(t.param) == l.space2 &&
-                     (slot == l.slot14 || slot == l.slot15 || long(slot) == l.slot12 || long(slot) == l.slot_sss))
+                     (slot == l.slot14 || slot == l.slot15 || long(slot) == l.slot12 || long(slot) == l.slot_sss ||
+                      long(slot) == l.slot_dir))
             {
-                const texture *tex = g_outputs[slot == l.slot14 ? 0 : slot == l.slot15 ? 1 : long(slot) == l.slot12 ? 2 : 3];
+                const texture *tex = g_outputs[slot == l.slot14              ? 0
+                                               : slot == l.slot15            ? 1
+                                               : long(slot) == l.slot12      ? 2
+                                               : long(slot) == l.slot_sss    ? 3
+                                                                             : 4];
                 if (tex != nullptr && tex->res != nullptr)
                     texture_srv(*tex, -1, at);
                 else
@@ -1689,7 +1698,7 @@ void lighting_draw(command_list *cmd, list_state &ls)
         unbind_ours(cmd, ls);
         return;
     }
-    const lighting_layout l = analyse(root->layout);
+    const lighting_layout l = analyze(root->layout);
     if (!l.ok)
     {
         log_once(l.why != nullptr ? l.why : "the lighting's layout is not as expected");
@@ -1789,7 +1798,7 @@ struct wpyr_layout
 };
 std::unordered_map<uint64_t, wpyr_layout> g_wpyr_layouts;
 
-wpyr_layout wpyr_analyse(uint64_t layout)
+wpyr_layout wpyr_analyze(uint64_t layout)
 {
     const auto it = g_wpyr_layouts.find(layout);
     if (it != g_wpyr_layouts.end())
@@ -1864,7 +1873,7 @@ const char *wpyr_bind(command_list *cmd, list_state &ls)
     const scene_state::root_state *root = scene_state::root_of(cmd, false);
     if (root == nullptr || root->layout == 0)
         return "the trace's root signature is not set at its draw";
-    const wpyr_layout l = wpyr_analyse(root->layout);
+    const wpyr_layout l = wpyr_analyze(root->layout);
     if (l.why != nullptr)
         return l.why;
     if (!wpyr_sampler_ok(root->layout))
@@ -1999,12 +2008,12 @@ void wpyr_draw(command_list *cmd, list_state &ls)
     ls.wpyr_bound = false;
 }
 
-// ---------------------------------------------------------------- the water's environment fallback, under g_record_lock
+// ---------------------------------------------------------------- water's environment fallback, under g_record_lock
 // The map of what the screen showed (ping-pong), the trace's rays and intensity and the trace's constants are made
 // and filled at the trace draw (wenv_draw). The fill at the resolve reads them (wenv_fill).
 
 texture g_wenv_map[2], g_wenv_dist[2], g_wenv_state[2], g_wenv_ray, g_wenv_rayi, g_wenv_rows;
-texture g_wenv_colour; // our copy of the trace's o0 for the resolve, filled where the map applies
+texture g_wenv_color; // our copy of the trace's o0 for the resolve, filled where the map applies
 int g_wenv_cur = 0;
 uint64_t g_wenv_frame = 0, g_wenv_gather_frame = 0, g_wenv_gathers = 0; // present count + 1 of the last pass / gather
 std::atomic<float> g_wenv_strength{0.0f}, g_wenv_smoothing{-1.0f}, g_wenv_dsmooth{-1.0f}, g_wenv_detail{0.01f};
@@ -2017,28 +2026,35 @@ const float WENV_TOLERANCE = 0.15f;         // the ray point within 15% of the s
 const float WENV_LEAST = 0.25f;             // least coverage that counts as a surface
 const float WENV_FULL = 0.75f;              // coverage that counts as full confidence
 const uint32_t WENV_BISECT = 6;             // bisections of the march
-const float WENV_HALF_LIFE = 300.0f;        // seconds for half the coverage of a direction off screen
-const float WENV_REPLACE_COLOR = 0.5f;      // a revisit whose color differs more (relative, L1) replaces the old value
-const float WENV_REPLACE_DIST = 0.25f;      // the same for the distance (relative)
+// The fallback's timing. Set from the window (wenv_life, wenv_tune) and from two hidden ini keys (water_tune_set).
+struct water_tune
+{
+    std::atomic<float> half_life{60.0f};  // seconds for half the coverage of a direction off screen (memory)
+    std::atomic<float> replace_color{0.5f}, replace_dist{0.25f}; // a revisit differing more replaces (L1, distance)
+    std::atomic<float> blend{0.5f};       // a new on-screen value against the old one
+    std::atomic<float> gap{10.0f};        // seconds without a gather that restart the map and the views
+    std::atomic<float> recenter{0.0f};    // meters from the anchor that re-center the map (0: only a still camera)
+    std::atomic<float> mv_angle{10.0f}, mv_dist{1.0f}; // a view joins when it differs by more (degrees, meters)
+    std::atomic<float> mv_age_full{15.0f}, mv_age_fade{30.0f}; // seconds at full weight, then the fade (lifetime)
+} g_tune;
 const float WENV_RESET = 25.0f;             // meters from the anchor that start the map again at the camera
 const float WENV_TAP_TOL = 3.14159265f / 1024.0f; // an anchored tap within one map texel of its direction
-const float WENV_BLEND = 0.5f;              // a new on-screen value against the old one
 std::chrono::steady_clock::time_point g_wenv_last_gather{};
-// Multi-view (wmv.hlsl): a ring of MV_N past views at half the trace size plus this frame's view (slot MV_N), the
-// views' constants, and the resolve's input made from the fill's result. On wherever the environment fallback runs.
+std::atomic<bool> g_wenv_restart{false};    // switched on again: what the map and the views hold is from before
+// Multi-view (wmv.hlsl): a ring of MV_N past views at half the trace size plus this frame's view (slot MV_N). Also
+// the views' constants and the resolve's input made from the fill's result. On wherever the environment fallback runs.
 texture g_mv_color, g_mv_dist, g_mv_meta, g_wenv_mv;
 uint64_t g_mv_frame = 0;           // present count + 1 of the last capture
 uint32_t g_mv_hw = 0, g_mv_hh = 0; // the half size the atlas was made for
 const uint32_t MV_N = 6;           // ring slots (wmv.hlsl MV_MAX_N is the most)
 static_assert(MV_N <= 6, "wmv.hlsl sizes its pick arrays MV_MAX_N = 6");
-const float MV_ANGLE = 10.0f * 0.0174532925f, MV_DIST = 1.0f; // a view joins when it differs by more from every stored
 const float MV_RATIO = 1.5f;       // views whose color scale differs by more (ratio) are dropped
 const float MV_CLEAR = 25.0f;      // meters from the newest view that clear the ring (teleport, load, cut)
 const float MV_CUT = 5.0f;         // a camera move since the previous traced frame (consecutive) that counts as a cut
 const uint32_t MV_STEPS = 64;      // march steps per missed texel: a quarter linear to 2 m, the rest log
 const float MV_VIEWS = 1.0f;       // the most views tested a texel (the one that sees most of the ray)
+static_assert(MV_VIEWS <= 1.0f, "wmv.hlsl MV_PICK: CSMVFill keeps one view's state in registers");
 const float MV_THICK = 0.3f, MV_THICK_PER = 0.03f; // accepted depth behind a stored surface: m + share of its distance
-const float MV_AGE_FULL = 30.0f, MV_AGE_FADE = 60.0f; // seconds at full weight, then the fade to 0
 const uint32_t MV_TILE = 16;       // wmv.hlsl MV_TILE: the tile minimums' size and the capture's group
 const uint32_t MV_ATLAS_MAX = 16384; // wmv.hlsl MV_ATLAS_MAX: slots wrap to more rows past this width
 // CSMVFill: frustum intervals, tile minimums and the sample jump (wmv.hlsl P2.x 32 / 64 / 512), all exact (WARP:
@@ -2059,7 +2075,8 @@ float mv_seconds()
     return std::chrono::duration<float>(std::chrono::steady_clock::now() - g_mv_start).count();
 }
 // The rows buffer (4 KB): the trace's constants at 0, the map's state (its center) at byte 1536 (element 96). The fill
-// reads the state there: the dispatch binds 7 SRVs (t7 is the camera block), so a state texture at t7 was never bound.
+// reads the state there. The dispatch binds 7 SRVs (t7 is the camera block). So a state texture at t7 would never be
+// bound.
 const uint32_t WENV_ROWS_BYTES = 4096, WENV_STATE_AT = 1536;
 static_assert(2048 + 256 * (MV_N + 2) <= WENV_ROWS_BYTES, "the views' meta (byte 2048) must fit in the rows buffer");
 static_assert(WENV_STATE_AT + 16 <= 2048, "the map state must not overlap the views' meta");
@@ -2194,7 +2211,7 @@ bool make_wenv_rows()
 
 // At a water trace draw: the trace's constants copied, the map updated from the scene color (once a frame) and the
 // trace's rays written. nullptr when done, else why not. The pipeline the game's bind set is back on the list after.
-// The heaps are ours: wpyr_draw, which always follows, binds its tables or puts the game's back.
+// The heaps are ours: wpyr_draw always follows and binds its tables or puts the game's back.
 const char *wenv_bind(command_list *cmd, list_state &ls)
 {
     auto *list = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
@@ -2235,8 +2252,8 @@ const char *wenv_bind(command_list *cmd, list_state &ls)
         const D3D12_RESOURCE_DESC d = res[i]->GetDesc();
         if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1)
             return "a texture of the trace is not a plain 2D texture";
-        // A state no barrier on this list recorded: the texture is bound to the trace's pixel shader at this draw, so
-        // it is in a shader resource state (or promotes from common). It is read as it is, with no barrier.
+        // A state no barrier on this list recorded: the texture is bound to the trace's pixel shader at this draw.
+        // So it is in a shader resource state (or promotes from common). It is read as it is, with no barrier.
         known[i] = ls.state_of(reinterpret_cast<uint64_t>(res[i]), state[i]);
         if (known[i] && (state[i] & WRITE_STATES) != 0)
             return "a texture of the trace is in a write state at the trace";
@@ -2323,14 +2340,22 @@ const char *wenv_bind(command_list *cmd, list_state &ls)
     const int next = gather ? 1 - g_wenv_cur : g_wenv_cur;
     if (gather)
     {
-        // Coverage is kept by time: the seconds since the last gather (at most 0.25, so a pause or a load costs little).
+        // Coverage is kept by time: the seconds since the last gather (at most 0.25 s: a pause or a load costs little).
         const auto t = std::chrono::steady_clock::now();
+        // The map ages only while gathering. After a gap, or once switched off and on, it may hold another time or
+        // place (within WENV_RESET). It starts again and so do the views.
+        if (g_wenv_restart.exchange(false) ||
+            (g_wenv_gathers != 0 && std::chrono::duration<float>(t - g_wenv_last_gather).count() > g_tune.gap.load()))
+        {
+            g_wenv_gathers = 0;
+            g_mv_clear = true;
+        }
         const float dt = g_wenv_gathers == 0 ? 0.0f
                                               : std::clamp(std::chrono::duration<float>(t - g_wenv_last_gather).count(),
                                                            0.0f, 0.25f);
         g_wenv_last_gather = t;
-        const float keep = std::exp2(-dt / WENV_HALF_LIFE), blend = WENV_BLEND, tol = WENV_TAP_TOL, reset = WENV_RESET,
-                    rc = WENV_REPLACE_COLOR, rd = WENV_REPLACE_DIST;
+        const float keep = std::exp2(-dt / g_tune.half_life.load()), blend = g_tune.blend.load(), tol = WENV_TAP_TOL,
+                    reset = WENV_RESET, rc = g_tune.replace_color.load(), rd = g_tune.replace_dist.load();
         uint32_t c[16] = {WENV_W, WENV_H};
         memcpy(&c[2], &WENV_WARP_CENTER, 4);
         memcpy(&c[15], &WENV_WARP, 4);
@@ -2339,6 +2364,7 @@ const char *wenv_bind(command_list *cmd, list_state &ls)
         memcpy(&c[7], &tol, 4);
         c[9] = g_wenv_gathers == 0 ? 1u : 0u;
         c[10] = 1; // anchored
+        c[11] = uint32_t(std::max(g_tune.recenter.load(), 0.0f) * 1000.0f + 0.5f); // mm, 0: still camera only
         memcpy(&c[12], &reset, 4);
         memcpy(&c[13], &rc, 4);
         memcpy(&c[14], &rd, 4);
@@ -2376,13 +2402,14 @@ const char *wenv_bind(command_list *cmd, list_state &ls)
         {
             const bool clear = g_mv_clear || made;
             g_mv_clear = false;
-            const float angle = MV_ANGLE, dist = MV_DIST, now_s = mv_seconds(), ratio = MV_RATIO, jump = MV_CLEAR;
+            const float angle = g_tune.mv_angle.load() * 0.0174532925f, dist = g_tune.mv_dist.load(), now_s = mv_seconds(),
+                        ratio = MV_RATIO, jump = MV_CLEAR;
             uint32_t c[16] = {MV_N};
             memcpy(&c[4], &angle, 4);
             memcpy(&c[5], &dist, 4);
             memcpy(&c[6], &now_s, 4);
             memcpy(&c[7], &ratio, 4);
-            const float expire = MV_AGE_FULL + MV_AGE_FADE, cut = MV_CUT;
+            const float expire = g_tune.mv_age_full.load() + g_tune.mv_age_fade.load(), cut = MV_CUT;
             c[8] = uint32_t(now);
             c[9] = clear ? 1u : 0u;
             memcpy(&c[12], &jump, 4);
@@ -2479,12 +2506,12 @@ void wenv_draw(command_list *cmd, list_state &ls)
 struct wenv_layout
 {
     const char *why = nullptr;
-    where colour;
+    where color;
     std::vector<table_param> tables;
 };
 std::unordered_map<uint64_t, wenv_layout> g_wenv_layouts;
 
-wenv_layout wenv_analyse(uint64_t layout)
+wenv_layout wenv_analyze(uint64_t layout)
 {
     const auto it = g_wenv_layouts.find(layout);
     if (it != g_wenv_layouts.end())
@@ -2497,7 +2524,7 @@ wenv_layout wenv_analyse(uint64_t layout)
         if (p != g_layouts.end())
             params = p->second;
     }
-    l.colour = find_srv(params, 4, 3);
+    l.color = find_srv(params, 4, 3);
     bool unbounded = false, mixed = false;
     uint32_t size = 0;
     for (size_t i = 0; i < params.size(); ++i)
@@ -2524,7 +2551,7 @@ wenv_layout wenv_analyse(uint64_t layout)
     }
     if (params.empty())
         l.why = "the resolve's root signature was not seen";
-    else if (!l.colour.table)
+    else if (!l.color.table)
         l.why = "the resolve's s4 t3 is not in a descriptor table";
     else if (unbounded || mixed)
         l.why = "a table of the resolve is unbounded or mixes samplers with views";
@@ -2548,7 +2575,7 @@ const char *wenv_fill(command_list *cmd, list_state &ls)
     const scene_state::root_state *root = scene_state::root_of(cmd, false);
     if (root == nullptr || root->layout == 0)
         return "the resolve's root signature is not set at its draw";
-    const wenv_layout l = wenv_analyse(root->layout);
+    const wenv_layout l = wenv_analyze(root->layout);
     if (l.why != nullptr)
         return l.why;
     std::vector<param_rec> params;
@@ -2574,10 +2601,10 @@ const char *wenv_fill(command_list *cmd, list_state &ls)
     for (const table_param &t : l.tables)
         if (t.param >= root->param_count || root->params[t.param].kind != scene_state::root_kind::table)
             return "a table of the resolve is not set at its draw";
-    if (!wenv_copy_texture(g_wenv_colour, src, format))
+    if (!wenv_copy_texture(g_wenv_color, src, format))
         return "our copy of the trace's color could not be made";
-    // Multi-view: this frame's views are captured at this size. Then the resolve reads g_wenv_mv, which CSMVFill
-    // writes from the fill's result in full.
+    // Multi-view: this frame's views are captured at this size. Then the resolve reads g_wenv_mv. CSMVFill writes
+    // it from the fill's result in full.
     const bool mv_now = g_wenv_views.load() && g_mv_frame == g_present.load() + 1 && g_mv_hw == (w + 1) / 2 &&
                         g_mv_hh == (h + 1) / 2 && g_mv_meta.res != nullptr;
     if (mv_now)
@@ -2607,8 +2634,8 @@ const char *wenv_fill(command_list *cmd, list_state &ls)
         uint32_t base = 0;
         g_device->get_descriptor_heap_offset({game}, 0, 0, &heap, &base);
         for (uint32_t slot = 0; slot < t.size; ++slot)
-            if (long(t.param) == l.colour.param && slot == l.colour.offset)
-                texture_srv(mv_now ? g_wenv_mv : g_wenv_colour, -1, copy.cpu_at(slot));
+            if (long(t.param) == l.color.param && slot == l.color.offset)
+                texture_srv(mv_now ? g_wenv_mv : g_wenv_color, -1, copy.cpu_at(slot));
             else
                 g_native->CopyDescriptorsSimple(1, copy.cpu_at(slot), game_slot(heap, base + slot),
                                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2619,17 +2646,17 @@ const char *wenv_fill(command_list *cmd, list_state &ls)
         std::vector<D3D12_RESOURCE_BARRIER> to, back;
         if (!copy_source(ls, src, to, back))
             return "the trace's color can't be copied on the resolve's list";
-        to.push_back(transition(g_wenv_colour.res, g_wenv_colour.state, D3D12_RESOURCE_STATE_COPY_DEST));
-        back.push_back(transition(g_wenv_colour.res, D3D12_RESOURCE_STATE_COPY_DEST, canonical(g_wenv_colour)));
+        to.push_back(transition(g_wenv_color.res, g_wenv_color.state, D3D12_RESOURCE_STATE_COPY_DEST));
+        back.push_back(transition(g_wenv_color.res, D3D12_RESOURCE_STATE_COPY_DEST, canonical(g_wenv_color)));
         list->ResourceBarrier(UINT(to.size()), to.data());
         D3D12_TEXTURE_COPY_LOCATION from = {}, into = {};
         from.pResource = src;
         from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        into.pResource = g_wenv_colour.res;
+        into.pResource = g_wenv_color.res;
         into.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         list->CopyTextureRegion(&into, 0, 0, 0, &from, nullptr);
         list->ResourceBarrier(UINT(back.size()), back.data());
-        g_wenv_colour.state = canonical(g_wenv_colour);
+        g_wenv_color.state = canonical(g_wenv_color);
     }
     // The trace's color readable from compute for the pass.
     const auto s = D3D12_RESOURCE_STATES(state);
@@ -2666,13 +2693,13 @@ const char *wenv_fill(command_list *cmd, list_state &ls)
     const bool filled = dispatch(f, pipeline(CSEnvFill, sizeof(CSEnvFill)),
                                  {view::from(INPUT_DEPTH), view(), view::of(g_wenv_map[e]), view::of(g_wenv_dist[e]),
                                   view::of(g_wenv_ray), view::of(g_wenv_rayi), view::of(g_wenv_rows)},
-                                 {view::of(g_wenv_colour, 0)}, c, (w + 7) / 8, (h + 7) / 8);
-    // Multi-view after the fill: every texel of g_wenv_mv from g_wenv_colour, missed ones through the stored views.
+                                 {view::of(g_wenv_color, 0)}, c, (w + 7) / 8, (h + 7) / 8);
+    // Multi-view after the fill: every texel of g_wenv_mv from g_wenv_color, missed ones through the stored views.
     bool mv_done = false;
     if (filled && mv_now)
     {
         const float hhf = float(g_mv_hh), now_s = mv_seconds(), thick = MV_THICK, per = MV_THICK_PER,
-                    full_age = MV_AGE_FULL, fade = MV_AGE_FADE;
+                    full_age = g_tune.mv_age_full.load(), fade = g_tune.mv_age_fade.load();
         uint32_t m[16] = {w, h, MV_N, g_mv_hw};
         memcpy(&m[4], &hhf, 4);
         memcpy(&m[5], &now_s, 4);
@@ -2684,7 +2711,7 @@ const char *wenv_fill(command_list *cmd, list_state &ls)
         memcpy(&m[13], &fade, 4);
         memcpy(&m[14], &MV_VIEWS, 4);
         mv_done = dispatch(f, pipeline(CSMVFill, sizeof(CSMVFill)),
-                           {view::from(INPUT_DEPTH), view::of(g_wenv_colour), view::of(g_wenv_rows), view::of(g_mv_color),
+                           {view::from(INPUT_DEPTH), view::of(g_wenv_color), view::of(g_wenv_rows), view::of(g_mv_color),
                             view::of(g_mv_dist), view::of(g_wenv_ray), view::of(g_wenv_rayi)},
                            {view::of(g_wenv_mv, 0)}, m, (w + 7) / 8, (h + 7) / 8);
     }
@@ -2826,7 +2853,7 @@ void find_motion(command_list *cmd)
 }
 
 // ---------------------------------------------------------------- foliage thickness (ao.cpp), part 2
-// The AO pass's space-4 t1 (normals), t2 and t3 and its tables. t2 gets the albedo; t3 keeps the game's slot (the
+// The AO pass's space-4 t1 (normals), t2 and t3 and its tables. t2 gets the albedo. t3 keeps the game's slot (the
 // copy declares it but never reads it). Under g_analysis_lock.
 struct fl_layout
 {
@@ -2836,7 +2863,7 @@ struct fl_layout
 };
 std::unordered_map<uint64_t, fl_layout> g_fl_layouts;
 
-fl_layout fl_analyse(uint64_t layout)
+fl_layout fl_analyze(uint64_t layout)
 {
     {
         std::lock_guard lock(g_analysis_lock);
@@ -2898,7 +2925,7 @@ const char *fl_bind(command_list *cmd, const scene_state::root_state &root, uint
         return "the G-buffer albedo was not taken from the lighting yet";
     if (g_present.load() + 1 - g_fl_taken > 2)
         return "the G-buffer albedo was not seen at the lighting in the last two frames";
-    const fl_layout l = fl_analyse(root.layout);
+    const fl_layout l = fl_analyze(root.layout);
     if (l.why != nullptr)
         return l.why;
     // The AO's normals are the G-buffer's: a size that differs from the albedo held means a resize since.
@@ -2960,8 +2987,9 @@ const char *fl_bind(command_list *cmd, const scene_state::root_state &root, uint
     return nullptr;
 }
 
-// At every dispatch (after the game's heaps are back): the game's AO pipeline with a foliage copy gets it, with our
-// tables, or the plain copy again (the foliage copy may still be set from an earlier dispatch on this list).
+// At every dispatch (after the game's heaps are back): the game's AO pipeline with a foliage copy gets it with our
+// tables. Otherwise it gets the plain copy again (the foliage copy may still be set from an earlier dispatch on this
+// list).
 void ao_foliage(command_list *cmd)
 {
     if ((g_users.load(std::memory_order_relaxed) & (1u << USER_AO)) == 0 || g_broken)
@@ -3076,13 +3104,13 @@ void on_queue_present(command_queue *queue, swapchain *, const rect *, const rec
 }
 
 // Off for DROP_AFTER presents in a row, only textures no frame reads before it writes them again (scene_inject.h
-// drop_texture). The capture, the environment maps, their state and rows, and the past views keep content across an
-// off period and stay.
+// drop_texture). The capture and the past views keep content across an off period and stay. So do the environment
+// maps with their state and rows.
 idle_count g_shared_idle;
 void shared_idle(uint64_t)
 {
-    // The hook comes back with g_first (enable_for): history reads are skipped, the rest is written by CSPrepare,
-    // CSDepthHalf and CSPyramidDown first. The previous gloss is read only with FLAG_GLOSS, which g_first clears.
+    // The hook comes back with g_first (enable_for): history reads are skipped. The rest is written by CSPrepare,
+    // CSDepthHalf and CSPyramidDown first. The previous gloss is read only with FLAG_GLOSS. g_first clears it.
     if (g_shared_idle.step(g_users.load() == 0))
         for (texture *t : {&g_depth[0], &g_depth[1], &g_normals, &g_pyramid, &g_motion, &g_gloss[0], &g_gloss[1]})
             drop_texture(*t);
@@ -3094,11 +3122,11 @@ void water_idle(uint64_t)
     // Built in full at every trace draw before the trace reads it.
     if (g_wpyr_idle.step(!g_wpyr_on.load()))
         drop_texture(g_wpyr);
-    // Rays and the colour copy: written in full in the frame the resolve reads them (wenv_fill needs this frame's
-    // pass, and binds them only when its copy and fill were recorded).
+    // Rays and the color copy: written in full in the frame the resolve reads them (wenv_fill needs this frame's
+    // pass. It binds them only when its copy and fill were recorded).
     const bool wenv = g_wenv_on.load();
     if (g_wenv_idle.step(!wenv))
-        for (texture *t : {&g_wenv_ray, &g_wenv_rayi, &g_wenv_colour})
+        for (texture *t : {&g_wenv_ray, &g_wenv_rayi, &g_wenv_color})
             drop_texture(*t);
     // The multi-view output: written in full by CSMVFill in the frame it is read. The ring stays.
     if (g_mv_idle.step(!wenv || !g_wenv_views.load()))
@@ -3162,8 +3190,13 @@ bool g_fl_user = false; // USER_AO is on (present only)
 
 void present()
 {
-    g_used = 0;
-    const uint64_t now = g_present.fetch_add(1) + 1;
+    uint64_t now;
+    {
+        // allocate() reads both under the lock: a list recording now must not mix this frame's slice and the old count.
+        std::lock_guard lock(g_record_lock);
+        g_used = 0;
+        now = g_present.fetch_add(1) + 1;
+    }
     // Foliage thickness: the hook runs while the AO has a foliage copy. Held textures go some frames after their
     // replacement, and all of them when it is off.
     if (const bool want = ao_foliage_wanted(); want != g_fl_user)
@@ -3227,7 +3260,10 @@ void enable_for(uint32_t user, bool on)
     if (user == USER_SSR2 || before == 0 || after == 0)
         g_gloss_state = 0;
     if (on && (user == USER_SSR2 || before == 0))
+    {
+        std::lock_guard lock(g_record_lock); // a run in progress clears it at its end
         g_first = true;
+    }
 }
 
 bool enabled()
@@ -3244,6 +3280,32 @@ void wpyr_enable(bool on)
     }
 }
 
+const water_tune_key WATER_TUNE_KEYS[WATER_TUNE_COUNT] = {{"TuneRecenter", 0.0f, 0.0f, 25.0f},
+                                                          {"TuneGap", 10.0f, 1.0f, 3600.0f}};
+
+void water_tune_set(int i, float v)
+{
+    std::atomic<float> *at[WATER_TUNE_COUNT] = {&g_tune.recenter, &g_tune.gap};
+    if (i >= 0 && i < WATER_TUNE_COUNT)
+        at[i]->store(std::clamp(v, WATER_TUNE_KEYS[i].min, WATER_TUNE_KEYS[i].max));
+}
+
+void wenv_life(float memory, float view_life)
+{
+    g_tune.half_life = memory;
+    g_tune.mv_age_full = view_life / 3.0f;
+    g_tune.mv_age_fade = view_life - view_life / 3.0f;
+}
+
+void wenv_tune(float update, float replace_color, float replace_distance, float view_angle, float view_distance)
+{
+    g_tune.blend = update;
+    g_tune.replace_color = replace_color;
+    g_tune.replace_dist = replace_distance;
+    g_tune.mv_angle = view_angle;
+    g_tune.mv_dist = view_distance;
+}
+
 void wenv_set(float strength, float smoothing, bool views, float distance_smoothing, float far_detail)
 {
     g_wenv_strength = strength;
@@ -3251,11 +3313,17 @@ void wenv_set(float strength, float smoothing, bool views, float distance_smooth
     g_wenv_dsmooth = distance_smoothing;
     g_wenv_detail = far_detail;
     if (g_wenv_views.exchange(views) != views)
+    {
+        if (views)
+            g_wenv_restart = true;
         dd_log(reshade::log::level::info, views ? "scene hook: water environment fallback past views on"
                                                 : "scene hook: water environment fallback past views off");
+    }
     const bool on = strength > 0.0f;
     if (g_wenv_on.exchange(on) != on)
     {
+        if (on)
+            g_wenv_restart = true;
         ++g_route_gen;
         dd_log(reshade::log::level::info, on ? "scene hook: water environment fallback on"
                                              : "scene hook: water environment fallback off");

@@ -8,13 +8,13 @@
 //   textures run with our heap set, beside the game's sampler heap. For such a draw every view table of the
 //   lighting is copied into our heap, once a frame per game table. Before any other GPU work on that list the
 //   game's heaps and tables are set back.
-// - Right before the first scene-lighting draw of a frame it runs the shared passes, then every registered pass,
-//   on the game's command list. The G-buffer is final there. Our root signature and pipelines are set with native
-//   calls. The game's compute root state and pipeline are set back afterwards.
+// - Right before the first scene-lighting draw of a frame it runs the shared passes and then every registered
+//   pass on the game's command list. The G-buffer is final there. Our root signature and pipelines are set with native
+//   calls. The game's compute root state and pipeline are set back afterward.
 // - Shared passes: the camera block, linear depth at full and half resolution, decoded normals with roughness,
 //   the forward-depth pyramid and the lit color capture.
-// - Lit color capture: when the lighting's render target is replaced on that list after scene-lighting draws, or
-//   the list is closed, the target is copied to an RGBA16F texture with mips, in exposed units.
+// - Lit color capture: when the lighting's render target is replaced on that list after scene-lighting draws or
+//   the list is closed, the target is copied to an RGBA16F texture with mips. It holds exposed units.
 // - At every scene-lighting draw with a patched copy ready, the copied space-2 table holds our textures at t14
 //   (slot 0) and t15 (slot 1) and the patched lighting pipeline is bound. If anything is missing, the game's own
 //   pipeline or the AO copy stays bound with the game's heaps. The reason is logged once.
@@ -122,8 +122,8 @@ const uint32_t USER_SSR2 = 0, USER_SSIL = 1, USER_SSS = 2, USER_AO = 3, USERS = 
 // Registered once by a user of the hook. Called once a frame after the shared passes, on the game's list.
 typedef void (*pass_fn)(const frame &f, const shared_set &s);
 void add_pass(pass_fn fn);
-// Slot 0 is space-2 t14 of the lighting, slot 1 t15, slot 2 t12, slot 3 t4 (screen-space shadow occlusion).
-// Slots 2 and 3 only where the table reaches them. nullptr binds a null view.
+// Slot 0 is space-2 t14 of the lighting, slot 1 t15, slot 2 t12, slot 3 t4 (screen-space shadow occlusion), slot 4
+// t11 (the directional sky light). Slots 2 to 4 only where the table reaches them. nullptr binds a null view.
 void set_output(uint32_t slot, texture *t);
 // True when the sun's constants were found at this frame's run and bound to our passes at b2. They are the
 // lighting's b0 space 3: [0].xyz direction toward the light in world axes, [1].xyz color. Otherwise b2 holds our
@@ -134,13 +134,13 @@ bool has_input(input i);
 
 // (Re)creates a texture when its size or format changes. True when it was made new (no history in it).
 bool make_texture(texture &t, DXGI_FORMAT format, uint32_t width, uint32_t height, uint32_t mips, bool output);
-// Releases t once the GPU is done with it (retire.h); make_texture makes it again. Only from an idle_fn, for a
+// Releases t once the GPU is done with it (retire.h). make_texture makes it again. Only from an idle_fn, for a
 // texture no list has used for DROP_AFTER presents.
 void drop_texture(texture &t);
 // Called from present() once a frame, before the releases.
 typedef void (*idle_fn)(uint64_t presents);
 void add_idle(idle_fn fn);
-// Presents a texture's user is off before the texture goes. Settings change on the present thread, so no list
+// Presents a texture's user is off before the texture goes. Settings change on the present thread. So no list
 // recorded later than that still uses it.
 const uint32_t DROP_AFTER = 8;
 struct idle_count
@@ -174,16 +174,32 @@ void enable_for(uint32_t user, bool on);
 bool enabled();
 // The water trace's depth pyramid for Skip empty steps and Fill misses. At every draw of a water trace that has a
 // pyramid copy (ssr_trace_pyramid), on the game's list right before the draw: our min/max pyramid of the trace's
-// depth (s4 t3) is built, the trace's view tables are copied into our heap with the pyramid in that slot, and the
+// depth (s4 t3) is built. The trace's view tables are copied into our heap with the pyramid in that slot. Then the
 // pyramid copy is bound. Any missing piece keeps the plain copy with the game's heaps. The reason is logged once.
 // Independent of enable_for.
 void wpyr_enable(bool on);
 // The water's environment fallback. Strength 0 is off. While on, at every water trace draw the pyramid route serves:
 // a map of what the screen showed around the camera is updated from the trace's scene color (once a frame) and the
 // trace's rays are written. At the water resolve, misses and faded edges of our copy of the trace's color take that
-// map along their ray, and the resolve reads our copy. Smoothing is the trace's own (the Smoothing setting). Any
+// map along their ray. The resolve reads our copy. Smoothing is the trace's own (the Smoothing setting). Any
 // missing piece keeps the game's bindings. The reason is logged once. Views: the past views too (wmv.hlsl): a ring of
 // earlier views of the scene the misses are marched through after the map.
-// distance_smoothing: the copy's (-1: the game's live value, as smoothing), far_detail: the copy's Far ripple detail.
+// distance_smoothing: the copy's (-1: the game's live value, as smoothing). far_detail: the copy's Far ripple detail.
 void wenv_set(float strength, float smoothing, bool views, float distance_smoothing, float far_detail);
+// Two hidden keys of [ScreenSpaceReflectionsWater] for the fallback: TuneRecenter (meters from the anchor that
+// re-center the map, 0: only a still camera) and TuneGap (seconds without water that restart it). Defaults 0 and 10.
+struct water_tune_key
+{
+    const char *key;
+    float def, min, max;
+};
+const int WATER_TUNE_COUNT = 2;
+extern const water_tune_key WATER_TUNE_KEYS[WATER_TUNE_COUNT];
+void water_tune_set(int i, float value);
+// Environment memory (the map's half life off screen) and Past view lifetime (a third at full weight, then the fade)
+// in seconds.
+void wenv_life(float memory, float view_life);
+// Environment update, the replace thresholds (relative color L1 and distance, 0 off) and the past view spacing
+// (degrees, meters).
+void wenv_tune(float update, float replace_color, float replace_distance, float view_angle, float view_distance);
 } // namespace scene

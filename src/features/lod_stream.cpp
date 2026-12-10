@@ -2,9 +2,9 @@
 //
 // A record consumer is a graphics pipeline whose input layout has a per-instance R32_UINT element (the record index)
 // and draws with 16-bit indices. At each of its draws the view its slot was given by IASetVertexBuffers goes to
-// lod_lists_stream_view: SizeInBytes and stride. ReShade's bind_vertex_buffers event carries no size, so
-// IASetVertexBuffers (ID3D12GraphicsCommandList slot 44) is hooked on the native list's vtable. The hook only notes
-// the views on this thread and calls the original.
+// lod_lists_stream_view: SizeInBytes and stride. ReShade's bind_vertex_buffers event carries no size. So
+// IASetVertexBuffers (ID3D12GraphicsCommandList slot 44) is hooked on the native list's vtable. The hook only notes the
+// views on this thread and calls the original.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX

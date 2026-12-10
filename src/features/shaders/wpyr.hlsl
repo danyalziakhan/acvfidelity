@@ -1,9 +1,9 @@
 // The water trace's min/max pyramid of its depth input T4, for Skip empty steps and Fill misses. Built on the trace's
 // command list right before the trace draw and bound in T4's slot with every mip (scene_inject.cpp, wpyr_draw).
 // R16G16_FLOAT:
-//   mip 0: (s, s >= 0 ? s : -inf). .x is T4's own fp16 value, so the game's sample_l .x reads the same bits.
+//   mip 0: (s, s >= 0 ? s : -inf). .x is T4's own fp16 value. So the game's sample_l .x reads the same bits.
 //   mip k: (min, max) of s over the texels of the cell with s >= 0, the game's "can be hit" sign test. NaN fails it.
-//          (+inf, -inf) when there is none. The last row and column of an odd size fold into the last cell, so cell
+//          (+inf, -inf) when there is none. The last row and column of an odd size fold into the last cell. So cell
 //          min(x >> k, size_k - 1) holds texel x (size_k = max(size >> k, 1)).
 // All values are copies of fp16 values. Nothing is rounded.
 

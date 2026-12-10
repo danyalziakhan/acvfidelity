@@ -58,7 +58,7 @@ const bool AIR_CAPPED[CAPPED] = {false, false, true, false, true};
 const float AIR_CAP = 3.0f;
 // Seconds for the values to fade from the settings down to the cap when a flight starts.
 const float AIR_FADE = 6.0f;
-// After landing the cap holds this long. Then the values climb back over AIR_RESTORE seconds, and grass over as
+// After landing the cap holds this long. Then the values climb back over AIR_RESTORE seconds. Grass climbs over as
 // many again.
 const double AIR_LANDED = 10.0;
 const float AIR_RESTORE = 25.0f;
@@ -236,7 +236,7 @@ void air_frame(double now, double frame, const float applied[CAPPED], const floa
             g_landed = now;
         if (limited && now - g_landed >= AIR_LANDED)
         {
-            // Clutter first. Grass last, since it adds the most new objects.
+            // Clutter first. Grass last: it adds the most new objects.
             bool others = false;
             for (int k = 0; k < CAPPED - 1; ++k)
                 if (g_ceiling[k] < NO_CEILING)
@@ -258,8 +258,8 @@ void air_frame(double now, double frame, const float applied[CAPPED], const floa
     if (g_air != g_air_logged)
     {
         g_air_logged = g_air;
-        dd_log(reshade::log::level::info, g_air ? "LOD: raven flight, clutter and grass at 3.0 at most"
-                                                : "LOD: the raven flight is over, clutter and grass climb back after 10 s");
+        dd_log(reshade::log::level::info, g_air ? "LOD: raven flight. Clutter and grass at 3.0 at most"
+                                                : "LOD: the raven flight is over. Clutter and grass climb back after 10 s");
     }
 }
 
@@ -269,7 +269,7 @@ void air_frame(double now, double frame, const float applied[CAPPED], const floa
 #define LOAD_NOTE(text) ((void)0)
 #endif
 // A long frame alone is a stall, not a load: the raven high over dense land stalls without loading anything. It
-// counts as a load when the game pauses its own detail within LOAD_WINDOW of it, as it does during loads.
+// counts as a load when the game pauses its own detail within LOAD_WINDOW of it. The game does that during loads.
 const char *load_sign(double now, double frame, float speed, bool game_paused)
 {
     if (g_hooked && speed > CAMERA_JUMP)
@@ -294,7 +294,7 @@ const char *load_sign(double now, double frame, float speed, bool game_paused)
         if (now - g_long_at > LOAD_WINDOW)
         {
             g_long_at = -1.0;
-            LOAD_NOTE("LOD: the long frame was a stall, detail kept");
+            LOAD_NOTE("LOD: the long frame was a stall. Detail kept");
         }
     }
     return nullptr;
@@ -339,8 +339,8 @@ void lod_control_frame()
         lod_hook_read(CAMERA_SPEED, speed);
     }
     // The game zeroes its second distance in the map, in menus and during loads. In the map and menus the values
-    // stay where they are, since dropping them there makes detail rise again on return and shows as pop-in. A load
-    // gets the game's own values.
+    // stay where they are. Dropping them there makes detail rise again on return. That shows as pop-in. A load gets
+    // the game's own values.
     const bool game_paused = g_hooked && second == 0.0f;
     const char *load = load_sign(now, frame, speed, game_paused);
     if (const char *sign = load)
@@ -361,7 +361,7 @@ void lod_control_frame()
     else if (g_paused && now >= g_hold_until)
     {
         g_paused = false;
-        dd_log(reshade::log::level::info, "LOD: loading over, detail rising back to the settings");
+        dd_log(reshade::log::level::info, "LOD: loading over. Detail rising back to the settings");
     }
     if (game_paused != g_frozen)
     {
@@ -369,8 +369,8 @@ void lod_control_frame()
         // The map's opening camera is high above the world. Its heights don't count.
         air_reset();
         if (!g_paused)
-            dd_log(reshade::log::level::info, g_frozen ? "LOD: the game paused its own detail (map or menu), "
-                                                         "values held as they are"
+            dd_log(reshade::log::level::info, g_frozen ? "LOD: the game paused its own detail (map or menu). "
+                                                         "Values held as they are"
                                                        : "LOD: the game's own detail resumed");
     }
     if (!g_paused && !g_frozen)
@@ -384,8 +384,8 @@ void lod_control_frame()
     if (update)
         update_values(now, frame);
     write_values();
-    // The object records' own memory follows the settings, not the applied values: a load drops the applied values
-    // to the game's for about a second, and following them freed and made again the 12 buffers at every load.
+    // The object records' own memory follows the settings, not the applied values. A load drops the applied values
+    // to the game's for about a second. Following them would free and make again the 12 buffers at every load.
     bool above = g_distance > 1.0f || g_grass > 1.0f || g_target_distance > 1.0f || g_target_grass > 1.0f;
     for (int k = 0; k < LOD_CATEGORIES; ++k)
         above |= g_applied[k] > 1.0f || g_target[k] > 1.0f;
@@ -398,7 +398,7 @@ void update_values(double now, double frame)
 {
     const bool low = g_paused;
     const float step = RISE * float(std::min(frame, 0.1));
-    // The settings, capped in the air. The ceilings move gradually, so the values follow gradually.
+    // The settings, capped in the air. The ceilings move gradually. So the values follow gradually.
     const float target_distance = std::max(1.0f, std::min(g_target_distance, g_ceiling[0]));
     float target[LOD_CATEGORIES];
     for (int k = 0; k < LOD_CATEGORIES; ++k)

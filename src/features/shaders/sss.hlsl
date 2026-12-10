@@ -1,4 +1,5 @@
-// Screen-space sun shadows. Two effects that only darken the sun's direct light, combined into one occlusion texture.
+// Screen-space sun shadows. Two effects that only darken the sun's direct light. They are combined into one occlusion
+// texture.
 // The patched scene lighting reads it at space-2 t4. In light_patch.cpp sun_ss the sun shadow S becomes min(S, 1 - o).
 // The passes, once a frame:
 //   SSSPrep     clears the contact texture to lit. Its first thread builds Bend's dispatch list from the sun direction
@@ -140,7 +141,7 @@ void SSSPrep(uint3 id : SV_DispatchThreadID)
 }
 
 // The lighting takes its sun visibility S = min(mask.y, mask.x) of the game's shadow mask (s2 t3, an integer load at
-// the pixel) before min(S, ours). Where mask.x is 0, S is 0 whatever our occlusion is, so both passes skip it.
+// the pixel) before min(S, ours). Where mask.x is 0, S is 0 whatever our occlusion is. So both passes skip it.
 
 Texture2D<float4> GameMask : register(t6); // read only with FLAG_MASK
 
@@ -333,8 +334,8 @@ void SSSContact(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         hard_shadow = min(hard_shadow, depth_delta);
     }
     // saturate(v x contrast + 1 - contrast) is 0 for every v <= dead (contrast >= 1). dead sits 1e-5 below
-    // (contrast - 1) / contrast, far more than the rounding of that mad, and the minima only fall from here on. A dead
-    // hard shadow makes the result min(0, ...) = 0. Four dead values make dot(0, 0.25) = 0.
+    // (contrast - 1) / contrast. That is far more than the rounding of that mad. The minima only fall from here on. A
+    // dead hard shadow makes the result min(0, ...) = 0. Four dead values make dot(0, 0.25) = 0.
     const float dead = (P1.z - 1.0) / P1.z - 1e-5;
     const int end = hard_shadow <= dead ? HARD_SHADOW_SAMPLES : samples;
     // The original's main and fade-out loops, four samples at a time: sample i goes to shadow_value[i & 3] and the
@@ -355,7 +356,7 @@ void SSSContact(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     hard_shadow = saturate(hard_shadow * P1.z + (1 - P1.z));
     float result = dot(shadow_value, 0.25);
     result = min(hard_shadow, result);
-    // Two waves can write one pixel. The larger 8-bit value, the lighter one, is kept, the same every frame.
+    // Two waves can write one pixel. The larger 8-bit value (the lighter one) is kept. It is the same every frame.
     if (all(write_xy >= 0.0) && all(write_xy < float2(P0.xy)))
         InterlockedMax(ContactOut[uint2(write_xy)], uint(round(saturate(result) * 255.0)) + 1u);
 }
@@ -405,8 +406,8 @@ bool march(float3 o, float3 l, float reach, uint steps, float jitter, float thic
 }
 
 // i / 255 correctly rounded to float, what an 8-bit UNORM load gives for the stored i. Built from integer operations
-// only: in binary i / 255 is the 8 bits of i repeated forever, so the 24 mantissa bits start at i's highest set bit and
-// round up when the next bit is 1. For 0 < i < 255 the tail is never zero, so there is no tie.
+// only: in binary i / 255 is the 8 bits of i repeated forever. So the 24 mantissa bits start at i's highest set bit and
+// round up when the next bit is 1. For 0 < i < 255 the tail is never zero. So there is no tie.
 float unorm8_float(uint i)
 {
     const uint p = 7u - uint(firstbithigh(max(i, 1u)));
@@ -459,7 +460,7 @@ void SSSFinal(uint3 id : SV_DispatchThreadID)
             if (!(dot(n, l) <= 0.0))
             {
                 const float jitter = (flags & FLAG_JITTER) != 0 ? noise_of(id.xy, P2.x) : 0.5;
-                // Moved toward the sun and a little off the surface before testing, so the surface doesn't shadow
+                // Moved toward the sun and a little off the surface before testing. So the surface doesn't shadow
                 // itself.
                 const float bias = P3.y * dist;
                 const float3 o = p + l * bias + n * (0.5 * bias);

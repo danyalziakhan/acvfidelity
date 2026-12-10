@@ -1,13 +1,10 @@
-// The SSR pixel shader is recognized by its size and checksum. Only that exact
-// build is ever changed. Some settings are literals already. The rest are
-// constant buffer reads that become literals. No-ops pad them to keep the
-// code size. Every place is checked against the game's code first. If one
-// differs, the game's own pipeline stays.
+// The SSR pixel shader is recognized by its size and checksum. Only that exact build is ever changed. Some settings are
+// literals already. The rest are constant buffer reads that become literals. No-ops pad them to keep the code size.
+// Every place is checked against the game's code first. If one differs, the game's own pipeline stays.
 //
-// The game's pipeline is a graphics one. Changing a setting means making a
-// new pipeline from its whole description. That description is copied when
-// the game creates it. Copies live until the game destroys its own pipeline
-// because recorded command lists may still use an older one.
+// The game's pipeline is a graphics one. Changing a setting means making a new pipeline from its whole description.
+// That description is copied when the game creates it. Copies live until the game destroys its own pipeline because
+// recorded command lists may still use an older one.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -47,9 +44,8 @@ const uint8_t SHADER_CHECKSUM[16] = {0xe8, 0x76, 0x2b, 0x4b, 0xb9, 0xaf, 0x25, 0
 
 const uint32_t NOP = 0x100003a;
 
-// An instruction whose last operand is a constant buffer value (4 tokens).
-// The copy puts a 2-token immediate there and two no-ops after it. The code
-// keeps its size.
+// An instruction whose last operand is a constant buffer value (4 tokens). The copy puts a 2-token immediate there and
+// two no-ops after it. The code keeps its size.
 struct site
 {
     size_t at;
@@ -60,14 +56,13 @@ struct site
 const site SMOOTHING = {0x5c8, 9, {0x9002034, 0x100012, 3, 0x10000a, 3, 0x30803a, 2, 0, 0xe}};
 // mul r1.x, r1.x, CB[13].x: hit tolerance in steps' depths.
 const site THICKNESS = {0xbe0, 9, {0x9000038, 0x100012, 1, 0x10000a, 1, 0x30800a, 2, 0, 0xd}};
-// Ray length: the scale of the ray. Steps: the sample count (an integer) in
-// the three places that read it.
+// Ray length: the scale of the ray. Steps: the sample count (an integer) in the three places that read it.
 const site LENGTH = {0xaac, 9, {0x9000038, 0x100072, 2, 0x100246, 2, 0x308ff6, 2, 0, 0xc}};
 const site COUNT_ITOF = {0xba4, 7, {0x700002b, 0x100082, 0, 0x30802a, 2, 0, 0xc}};
 const site COUNT_UTOF = {0xd08, 7, {0x7000056, 0x100022, 0, 0x30802a, 2, 0, 0xc}};
 const site COUNT_LOOP = {0xe0c, 9, {0x9000050, 0x100042, 4, 0x10002a, 3, 0x30802a, 2, 0, 0xc}};
-// mul_sat r3.y, r0.w, CB[15].x: the pixel's world size times this is how
-// much the normal flattens with distance. More is flatter.
+// mul_sat r3.y, r0.w, CB[15].x: the pixel's world size times this is how much the normal flattens with distance. More
+// is flatter.
 const site DISTANCE_SMOOTHING = {0x528, 9, {0x9002038, 0x100022, 3, 0x10003a, 0, 0x30800a, 2, 0, 0xf}};
 // add r0.w, r0.w, CB[16].w: where the top and bottom fade starts (0.70).
 const site EDGE_Y = {0x160c, 9, {0x9000000, 0x100082, 0, 0x10003a, 0, 0x30803a, 2, 0, 0x10}};
@@ -82,23 +77,21 @@ struct literal
     size_t at;
     uint32_t game;
 };
-// mul r3.x, r3.x, l(0.01): distance in meters scales the exponent of the
-// flattening, f^(d * this) + f with f < 1. More is less flattening far away.
+// mul r3.x, r3.x, l(0.01): distance in meters scales the exponent of the flattening, f^(d * this) + f with f < 1. More
+// is less flattening far away.
 const literal FAR_DETAIL = {0x54c + 24, 0x3c23d70a};
 // lt r0.x, l(0.866020), r0.x: rays more toward the camera than this get none.
 const literal RAY_CUTOFF = {0x7a0 + 16, 0x3f5db37d};
-// mul r0.z, r0.z, l(0.7) in a log/exp: min(ray, 1)^this scales the tolerance
-// of short rays. A smaller power is thicker.
+// mul r0.z, r0.z, l(0.7) in a log/exp: min(ray, 1)^this scales the tolerance of short rays. A smaller power is thicker.
 const literal SHORT_THICKNESS = {0xb14 + 24, 0x3f333333};
-// mul ..., l(0.5, -0.5, 0, 0.0175) in a log/exp: 1 - depth^this is the least
-// tolerance. A larger power is thicker far away.
+// mul ..., l(0.5, -0.5, 0, 0.0175) in a log/exp: 1 - depth^this is the least tolerance. A larger power is thicker far
+// away.
 const literal FAR_THICKNESS = {0xc1c + 36, 0x3c8f5c29};
-// mul r0.xy, r0.xyxx, l(1.5, 0.1): the per-pixel step jitter in steps and
-// the steps it takes to ramp in (scaled by the noise).
+// mul r0.xy, r0.xyxx, l(1.5, 0.1): the per-pixel step jitter in steps and the steps it takes to ramp in (scaled by the
+// noise).
 const literal JITTER = {0xd4c + 24, 0x3fc00000};
 const literal JITTER_RAMP = {0xd4c + 28, 0x3dcccccd};
-// mul r0.w, r0.w, l(0.0125): the first sample is at least this far (times
-// 128 / steps). This avoids self hits.
+// mul r0.w, r0.w, l(0.0125): the first sample is at least this far (times 128 / steps). This avoids self hits.
 const literal START_OFFSET = {0xdb8 + 24, 0x3c4ccccd};
 const literal *const LITERALS[] = {&FAR_DETAIL, &RAY_CUTOFF, &SHORT_THICKNESS, &FAR_THICKNESS,
                                    &JITTER, &JITTER_RAMP, &START_OFFSET};
@@ -115,18 +108,15 @@ struct rewrite
     uint32_t slot[3]; // the token indexes they go into
 };
 const uint32_t LIT = 0;
-// The side fade is 1 - sat((|x| - start) * sharpness). It shares a rewrite
-// with the top and bottom sharpness. mov r2.x, -CB[16].z becomes
-// mov r2.xzw, l(-start, 0, side sharpness, top sharpness). Then
-// mul_sat r1.zw, r1.zzzw, CB[16].xxxy reads r2.zzzw instead. r2.z and r2.w
-// are free there.
+// The side fade is 1 - sat((|x| - start) * sharpness). It shares a rewrite with the top and bottom sharpness.
+// mov r2.x, -CB[16].z becomes mov r2.xzw, l(-start, 0, side sharpness, top sharpness). Then
+// mul_sat r1.zw, r1.zzzw, CB[16].xxxy reads r2.zzzw instead. r2.z and r2.w are free there.
 const rewrite EDGE_X = {0x1630, 8, {0x8000036, 0x100012, 2, 0x8030802a, 0x41, 2, 0, 0x10},
                         8, {0x8000036, 0x1000d2, 2, 0x4002, LIT, 0, LIT, LIT}, 3, {4, 6, 7}};
 const rewrite EDGE_SHARPNESS = {0x1688, 9, {0x9002038, 0x1000c2, 1, 0x100ea6, 1, 0x308406, 2, 0, 0x10},
                                 7, {0x7002038, 0x1000c2, 1, 0x100ea6, 1, 0x100ea6, 2}, 0, {}};
-// The output is lerp(CB[13].w, CB[14].x, water) * reflection. Both constants
-// are 1 in the game. add r0.y, -CB[13].w, CB[14].x becomes mov r0.y, l(0).
-// Then mad r0.x, r0.x, r0.y, CB[13].w adds l(intensity).
+// The output is lerp(CB[13].w, CB[14].x, water) * reflection. Both constants are 1 in the game.
+// add r0.y, -CB[13].w, CB[14].x becomes mov r0.y, l(0). Then mad r0.x, r0.x, r0.y, CB[13].w adds l(intensity).
 const rewrite INTENSITY_A = {0x1a7c, 12, {0xc000000, 0x100022, 0, 0x8030803a, 0x41, 2, 0, 0xd, 0x30800a, 2, 0, 0xe},
                              5, {0x5000036, 0x100022, 0, 0x4001, 0}, 0, {}};
 const rewrite INTENSITY_B = {0x1aac, 11, {0xb000032, 0x100012, 0, 0x10000a, 0, 0x10001a, 0, 0x30803a, 2, 0, 0xd},
@@ -136,8 +126,8 @@ const rewrite *const REWRITES[] = {&EDGE_X, &EDGE_SHARPNESS, &INTENSITY_A, &INTE
 // The noise lookup: uv / (pixel size x 64). The pass is half resolution. 64 then puts each pixel between two
 // noise texels. 128 gives every pixel a texel of its own.
 const size_t AT_NOISE = 0x81c + 8 * 4; // mul r0.xy, CB2[0][9].xyxx, l(64, 64, 0, 0)
-// The march keeps the first step within the hit tolerance. Refinement halves the last step a few times,
-// keeping the half where the ray crosses the surface. Before mad r0.xy, r2.xyxx, r0.xxxx, r1.yzyy.
+// The march keeps the first step within the hit tolerance. Refinement halves the last step a few times.
+// It keeps the half where the ray crosses the surface. Before mad r0.xy, r2.xyxx, r0.xxxx, r1.yzyy.
 const size_t AT_HIT = 0x130c;
 const uint32_t HIT_GAME[9] = {0x9000032, 0x100032, 0, 0x100046, 2, 0x100006, 0, 0x100596, 1};
 const uint32_t REFINE_START[93] = {0x8000000, 0x100012, 0x4, 0x10000A, 0x0, 0x8010000A, 0x41, 0x3, 0x7000034, 0x100012, 0x4, 0x10000A, 0x4, 0x4001, 0x0, 0x5000036, 0x100022, 0x4, 0x10000A, 0x0, 0x9000032, 0x100032, 0x6, 0x100046, 0x2, 0x100006, 0x4, 0x100596, 0x1, 0x9000000, 0x100032, 0x6, 0x100046, 0x6, 0x308AE6, 0x2, 0x0, 0x9, 0xD000048, 0x100042, 0x6, 0x100046, 0x6, 0x207C96, 0x4, 0x3, 0x206000, 0x1, 0x0, 0x4001, 0x0, 0x8000000, 0x100082, 0x6, 0x8010002A, 0xC1, 0x6, 0x4001, 0x3F800000, 0x9000032, 0x100012, 0x7, 0x10002A, 0x2, 0x10000A, 0x4, 0x10003A, 0x1, 0x8000000, 0x100012, 0x7, 0x10000A, 0x7, 0x8010003A, 0x41, 0x6, 0xA000032, 0x100012, 0x7, 0x8010002A, 0x41, 0x0, 0x10000A, 0x1, 0x10000A, 0x7, 0x7000031, 0x100042, 0x4, 0x4001, 0x0, 0x10000A, 0x7};
@@ -202,8 +192,7 @@ const int TRACE_VARIANTS_COUNT = int(std::size(TRACE_VARIANTS));
 // The current values, under g_lock.
 float g_values[SSR_PARAMS];
 
-// The bind event reads `game` and `active` without a lock. Everything else
-// changes under g_lock.
+// The bind event reads `game` and `active` without a lock. Everything else changes under g_lock.
 struct slot
 {
     std::atomic<uint64_t> game{0};
@@ -379,11 +368,12 @@ int trace_variant_of(const shader_desc &shader)
 #include "ssr_skip_data.h"
 
 // The water trace skip. Before each pass of 4 samples the copy gathers the trace's own depth (T4). When no sample
-// of the next 1 (or 4) passes can hit, it skips them. Otherwise the game's pass runs unchanged. First hit wins, so
+// of the next 1 (or 4) passes can hit, it skips them. Otherwise the game's pass runs unchanged. First hit wins. So
 // hits, color and depth stay bit for bit the same. It is not a setting. It runs only at the maximum of 4096 steps.
 // Fewer steps keep the plain loop. The level set follows the step density. The full-resolution trace (variant 1)
-// has the finest texels per step. The half-resolution trace also runs at three quarters, counted as 3/4 of full. Where the game's loop differs from the
-// known code the copy is made without it. False only if an insertion fails after the code was changed.
+// has the finest texels per step. The half-resolution trace also runs at three quarters, counted as 3/4 of full.
+// Where the game's loop differs from the known code the copy is made without it. False only if an insertion fails
+// after the code was changed.
 bool add_trace_skip(std::vector<uint8_t> &code, const float *v, int variant)
 {
     const uint32_t steps = std::max(uint32_t(v[SSR_STEPS]) / 4 * 4, 4u);
@@ -415,7 +405,7 @@ bool add_trace_skip(std::vector<uint8_t> &code, const float *v, int variant)
 
 // Skip empty steps and Fill misses read our min/max pyramid of the trace's depth. The scene hook builds it and binds it
 // in T4's slot at the trace's draw (scene::wpyr_enable). Only the pyramid copy has them. The plain copy the game's bind
-// sets keeps the strip skip above, so a draw the hook can't serve runs as it does with the setting off.
+// sets keeps the strip skip above. So a draw the hook can't serve runs as it does with the setting off.
 bool skip_on(const float *v)
 {
     return v[SSR_TRACE_SKIP] >= 0.5f;
@@ -423,7 +413,7 @@ bool skip_on(const float *v)
 
 // Before each span of passes the copy reads the pyramid's cells under the span's texels. When no depth in them can be
 // hit, the span is skipped. Spans of 64, 16, 4 and 1 passes, or fewer levels with fewer steps. Otherwise the game's
-// pass runs unchanged. First hit wins, so hits, color and depth stay bit for bit the same. Where the game's loop
+// pass runs unchanged. First hit wins. So hits, color and depth stay bit for bit the same. Where the game's loop
 // differs from the known code the copy is made without it. False only if an insertion fails after the code was
 // changed.
 bool add_pyramid_skip(std::vector<uint8_t> &code, const float *v, int variant)
@@ -483,7 +473,7 @@ bool add_trace_fill(std::vector<uint8_t> &code, const float *v, int variant)
 // screen and falls past the edge. The game's loop already tests the edge column there through its clamp sampler. The
 // color of a hit past the edge is read half a texel of the read mip inside the edge. RayEndFade e > 0: alpha x
 // sat((1 - t) / e). Hit color and depth stay bit for bit. Only the fade changes. The sites are the game's own
-// instructions, found in the code after every other edit, so this runs last. The parts use r<temps> and
+// instructions, found in the code after every other edit. So this runs last. The parts use r<temps> and
 // r<temps + 1>. Where a site is missing or found twice the copy is made without the tail.
 bool seam_find(const std::vector<uint8_t> &code, const uint32_t *tokens, size_t count, size_t &at, uint32_t &temps)
 {
@@ -663,12 +653,12 @@ bool make_trace_copy(std::vector<uint8_t> &code, const float *v, const trace_var
         if (!dxbc_insert(code, t.at_hit, tokens.data(), uint32_t(tokens.size())))
             return false;
     }
-    // The skip sits inside the loop, the fill after it, both before the refinement: inserted here, back to front.
+    // The skip sits inside the loop and the fill after it. Both go before the refinement. Inserted here, back to front.
     const int variant = int(&t - TRACE_VARIANTS);
     if (pyramid ? !add_trace_fill(code, v, variant) || !add_pyramid_skip(code, v, variant)
                 : !add_trace_skip(code, v, variant))
         return false;
-    // The tail finds its sites in the edited code, so it goes last.
+    // The tail finds its sites in the edited code. So it goes last.
     if (!add_trace_tail(code, v, variant))
         return false;
     uint32_t sum[4];
@@ -682,7 +672,7 @@ bool make_trace_copy(std::vector<uint8_t> &code, const float *v, const trace_var
 // Thickness, Far thickness, Jitter, Start offset and Ray length are in units of the ray. They mean the same at any
 // resolution. Noise spread at 64 maps one noise texel to one trace pixel at either size. Distance smoothing reads
 // the pixel's own footprint. Hit refinement halves the remaining error in ray units each round. A full-resolution
-// pixel is half as wide, so it takes one round more for the same error in pixels (up to 4).
+// pixel is half as wide. So it takes one round more for the same error in pixels (up to 4).
 void full_res_values(const float *v, float *out)
 {
     memcpy(out, v, sizeof(float) * SSR_PARAMS);
@@ -693,10 +683,10 @@ void full_res_values(const float *v, float *out)
 }
 
 // Three quarters (1440x900 at 1920x1200). The game keeps the half-resolution trace FB8890 there at that size.
-// A pixel is 2/3 of a half-resolution one. The same error in pixels takes log2(1.5) = 0.58 more refinement rounds,
-// so one more (up to 4). Everything in ray units stays. The water lighting still upscales by 4/3, so Smooth upscale
+// A pixel is 2/3 of a half-resolution one. The same error in pixels takes log2(1.5) = 0.58 more refinement rounds.
+// So one more (up to 4). Everything in ray units stays. The water lighting still upscales by 4/3. So Smooth upscale
 // stays with the 4/3 texel (make_upscale_copy_ratio). Softening blends with the 4 neighbors one target pixel away.
-// Its reach shrinks with the texel like the steps do, so the same value gives the same relative smoothing.
+// Its reach shrinks with the texel like the steps do. So the same value gives the same relative smoothing.
 void three_quarter_values(const float *v, float *out)
 {
     memcpy(out, v, sizeof(float) * SSR_PARAMS);
@@ -782,7 +772,7 @@ bool history_edits(const float *v)
 }
 
 // The water lighting reads the half-resolution reflection with one bilinear sample. Bilinear has a kink at
-// every texel, so reflected edges show 2-pixel steps. The smooth upscale adds a B-spline read (4 bilinear taps)
+// every texel. So reflected edges show 2-pixel steps. The smooth upscale adds a B-spline read (4 bilinear taps)
 // and mixes it in by the setting. The SSR texel is 2 x the shader's own 1 / full-res size (CB2[0][52].xy).
 int water_shader(const shader_desc &shader)
 {
@@ -897,7 +887,7 @@ std::atomic<bool> g_floor_logged[std::size(LIGHTING_NAMES)];
 
 // The water lighting's copy for a target size: 0 half, 1 three quarters (the upscale's 4/3 texel), 2 any other (no
 // smooth upscale). Smooth upscale goes first: it needs the game's code at its known place. Water haze follows with a
-// temp above the upscale's, then on the lake shaders Far reflection (two temps above). One copy carries all three.
+// temp above the upscale's. Then Far reflection on the lake shaders (two temps above). One copy carries all three.
 // False when nothing changed: the game's own pipeline then.
 bool make_lighting_copy(std::vector<uint8_t> &code, const float *v, int water, int lighting, int size)
 {
@@ -928,7 +918,7 @@ bool make_lighting_copy(std::vector<uint8_t> &code, const float *v, int water, i
             dd_log(reshade::log::level::warning, text);
         }
     }
-    // Far reflection: F_env = max(F_env, Schlick(F0, c)), so far water keeps its reflection at grazing angles. c is
+    // Far reflection: F_env = max(F_env, Schlick(F0, c)). Far water keeps its reflection at grazing angles. c is
     // the wave normal's n.V (Ripples) or flat water's up.V (Flat). Lake shaders only, after Water haze (its 1 - F
     // reads the floored F_env).
     const int floor = int(v[SSR_FAR_REFLECTION] + 0.5f);
@@ -981,10 +971,19 @@ bool apply_lighting(slot &s, const float *v)
     return ok;
 }
 
+// The environment fallback's timing (scene::wenv_life, scene::wenv_tune). No copy reads it.
+bool fallback_timing(int i)
+{
+    return i == SSR_PAST_VIEW_LIFE || i == SSR_ENV_MEMORY || i == SSR_ENV_UPDATE || i == SSR_REPLACE_COLOR ||
+           i == SSR_REPLACE_DISTANCE || i == SSR_PAST_VIEW_ANGLE || i == SSR_PAST_VIEW_DISTANCE;
+}
+
 // Whether a slot's copies read value i. The water lighting reads only its three. The trace reads none of the
-// lighting's or the resolve's. Everything else counts, so an unknown use rebuilds.
+// lighting's or the resolve's. Everything else counts. So an unknown use rebuilds.
 bool slot_reads(const slot &s, int i)
 {
+    if (fallback_timing(i))
+        return false;
     const bool lighting_key =
         i == SSR_UPSCALE || i == SSR_UPSCALE_FILTER || i == SSR_WATER_HAZE || i == SSR_FAR_REFLECTION;
     if (s.lighting >= 0)
@@ -1006,7 +1005,7 @@ bool apply_to_ex(slot &s, const float *v)
                          : i != SSR_SOFTEN && i != SSR_UPSCALE && i != SSR_UPSCALE_FILTER && i != SSR_ANGLE &&
                                i != SSR_RESOLUTION && (i != SSR_MIP_SCALE || s.trace > 0) &&
                                i != SSR_HISTORY_MOTION && i != SSR_WATER_HAZE && i != SSR_FAR_REFLECTION &&
-                               i != SSR_ENV_FALLBACK &&
+                               i != SSR_ENV_FALLBACK && !fallback_timing(i) &&
                                differs(v, i);
     any |= s.resolve && history_edits(v);
     uint64_t active = 0, alt = 0, pyr = 0;
@@ -1102,6 +1101,9 @@ void apply_all()
                     env >= 1.5f,
                     differs(g_values, SSR_DISTANCE_SMOOTHING) ? g_values[SSR_DISTANCE_SMOOTHING] : -1.0f,
                     g_values[SSR_FAR_DETAIL]);
+    scene::wenv_life(g_values[SSR_ENV_MEMORY], g_values[SSR_PAST_VIEW_LIFE]);
+    scene::wenv_tune(g_values[SSR_ENV_UPDATE], g_values[SSR_REPLACE_COLOR], g_values[SSR_REPLACE_DISTANCE],
+                     g_values[SSR_PAST_VIEW_ANGLE], g_values[SSR_PAST_VIEW_DISTANCE]);
 }
 
 void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const pipeline_subobject *subobjects,
@@ -1206,10 +1208,10 @@ void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
     for (const slot &s : g_slots)
         if (s.game.load(std::memory_order_acquire) == pipe.handle)
         {
-            // A full-size target needs no smooth upscale or softening, so the game's own resolve runs. A
-            // three-quarter target takes the water copy made for its 4/3 texel. Any other size, or none read yet,
-            // takes the water copy without smooth upscale, which only knows these two texels. Water haze and Far
-            // reflection need none.
+            // A full-size target needs no smooth upscale or softening. So the game's own resolve runs. A three-quarter
+            // target takes the water copy made for its 4/3 texel. Any other size or none read yet takes the water copy
+            // without smooth upscale. Smooth upscale only knows these two texels. Water haze and Far reflection need
+            // none.
             const int live = ssr_res_live();
             const uint64_t active = s.lighting >= 0 ? (live == 0   ? s.active.load(std::memory_order_acquire)
                                                        : live == 1 ? s.active_alt.load(std::memory_order_acquire)
@@ -1319,32 +1321,55 @@ const param_def SSR_DEFS[SSR_PARAMS] = {
      0, 0, 0.5f, "%.2f", false, false, true},
     {"EnvironmentFallback", "Environment fallback", "Fills water reflections that leave the screen.\n"
      "Map uses what the camera saw before. Map + past views also searches\n"
-     "earlier views of the scene, which fills near shores and bridges. The game uses Off.",
+     "earlier views of the scene. This fills near shores and bridges. The game uses Off.",
      0, 0, 2, "%.0f", true, false, false},
-    {"FarReflection", "Far reflection", "Keeps far water reflecting at low angles, where the game lets it fade.\n"
+    {"FarReflection", "Far reflection", "Keeps far water reflecting at low angles. The game lets it fade there.\n"
      "Ripples keeps each ripple's own shine. Flat treats the water as flat. The game uses Off.",
      0, 0, 2, "%.0f", true, false, false},
+    {"PastViewLifetime", "Past view lifetime", "How long a past view is used, in seconds. It fades out over the last\n"
+     "two thirds. Shorter forgets moved things sooner.",
+     45, 10, 300, "%.0f s", true, false, false},
+    {"EnvironmentMemory", "Environment memory", "How long the fallback remembers what is out of view, in seconds.\n"
+     "Its confidence in what it saw there halves over this time.",
+     60, 10, 900, "%.0f s", true, false, false},
+    {"EnvironmentUpdate", "Environment update", "How much of what the screen shows now goes into the fallback each frame.\n"
+     "Higher clears old content faster. Lower is steadier on rippling water.",
+     0.5f, 0.05f, 1, "%.2f", false, false, false},
+    {"ReplaceThresholdColor", "Replace threshold, color", "How much a spot's color must change for the new view to replace\n"
+     "the stored one at once instead of blending in. Lower clears moving things faster. 0 turns it off.",
+     0.5f, 0, 2, "%.2f", false, false, false},
+    {"ReplaceThresholdDistance", "Replace threshold, distance", "How much a spot's distance must change for the new view to\n"
+     "replace the stored one at once. Lower clears moving things faster. 0 turns it off.",
+     0.25f, 0, 1, "%.2f", false, false, false},
+    {"PastViewSpacingAngle", "Past view spacing, angle", "How far the camera turns before a new past view is kept.\n"
+     "Lower keeps newer views. The 6 kept views then cover less of the surroundings.",
+     10, 1, 90, "%.0f deg", true, false, false},
+    {"PastViewSpacingDistance", "Past view spacing, distance", "How far the camera moves before a new past view is kept.\n"
+     "Lower keeps newer views. The 6 kept views then cover less of the surroundings.",
+     1, 0.1f, 10, "%.1f m", false, false, false},
 };
 
 // The presets change only tested values. Smoothing stays at the game's 0.70 (higher looked less real and showed the
-// fallback seam more). More steps give sharper thin reflections. Thickness is counted in steps, so it is already tighter with more steps. It falls from the game's 2.0
-// to 1.0. Below 1.0 a surface crossed between two steps can be missed. Jitter falls as the steps rise. Edge reach top
-// and bottom 0.85 with sharpness 1.5 in every Fidelity preset: a wide crossfade into the environment fallback instead
-// of a cut at the screen edge. Far thickness 0.010 finds far reflections instead of the plain
-// fallback. Lower adds noise in reflections of trees. Sharp in motion keeps the history only at rest. Skip empty
-// steps and Fill misses are on in every Fidelity preset. Environment fallback is Map at I and II, Map + past
-// views at III. Game keeps the game's loop. Water haze 0 is the physical
-// 1 - F. It cuts the veil on far and mid water and keeps the contrast. Far reflection is Ripples in every Fidelity
-// preset: far water keeps its reflection and each ripple its own n.V.
+// fallback seam more). More steps give sharper thin reflections. Thickness is counted in steps. So it is already
+// tighter with more steps. It falls from the game's 2.0 to 1.0. Below 1.0 a surface crossed between two steps can be
+// missed. Jitter falls as the steps rise. Edge reach top and bottom 0.85 with sharpness 1.5 in every Fidelity preset:
+// a wide crossfade into the environment fallback instead of a cut at the screen edge. Far thickness 0.010 finds far
+// reflections instead of the plain fallback. Lower adds noise in reflections of trees. Sharp in motion keeps the
+// history only at rest. Skip empty steps and Fill misses are on in every Fidelity preset. Environment fallback is Map
+// at I and II and Map + past views at III. Past view lifetime 45 s (15 full, 30 fading) and Environment memory 60 s
+// clear moved things sooner than the 90 s and 300 s of 0.9.3. Environment update, the replace thresholds and the past
+// view spacing are the values the fallback was tested with. Game never runs the fallback and keeps the game's loop.
+// Water haze 0 is the physical 1 - F. It cuts the veil on far and mid water and keeps the contrast. Far reflection is
+// Ripples in every Fidelity preset: far water keeps its reflection and each ripple its own n.V.
 const float SSR_PRESET_VALUES[PRESETS][SSR_PARAMS] = {
     {0.70f, 2, 1.6f, 128, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.0175f, 1.5f, 0.1f, 0.0125f, 0.70f, 0.95f, 20,
-     3.3333f, 1, 64, 0, 0, 0, 1, 35, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0},
+     3.3333f, 1, 64, 0, 0, 0, 1, 35, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 45, 60, 0.5f, 0.5f, 0.25f, 10, 1},
     {0.70f, 1.6f, 1.6f, 512, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 1.25f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
-     1.5f, 1, 128, 0.17f, 2, 0.33f, 1, 43, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1},
+     1.5f, 1, 128, 0.17f, 2, 0.33f, 1, 43, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 45, 60, 0.5f, 0.5f, 0.25f, 10, 1},
     {0.70f, 1.3f, 1.6f, 1024, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 1.0f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
-     1.5f, 1, 128, 0.33f, 3, 0.67f, 1, 52, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1},
+     1.5f, 1, 128, 0.33f, 3, 0.67f, 1, 52, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 45, 60, 0.5f, 0.5f, 0.25f, 10, 1},
     {0.70f, 1, 1.6f, 4096, 0.05f, 0.01f, 0.86602f, 1.0f / 0.7f, 0.010f, 0.5f, 0.1f, 0.0125f, 0.85f, 0.95f, 20,
-     1.5f, 1, 128, 0.5f, 4, 1.0f, 1, 60, 2, 1, 1, 1, 1, 0, 0, 0, 2, 1},
+     1.5f, 1, 128, 0.5f, 4, 1.0f, 1, 60, 2, 1, 1, 1, 1, 0, 0, 0, 2, 1, 45, 60, 0.5f, 0.5f, 0.25f, 10, 1},
 };
 
 void ssr_register()
@@ -1410,6 +1435,12 @@ const char *ssr_inactive_note(int param, const float values[SSR_PARAMS])
         return "Used below full resolution.";
     if ((param == SSR_TRACE_FILL || param == SSR_ENV_FALLBACK) && !skip_on(values))
         return "Needs Skip empty steps.";
+    const float env = skip_on(values) ? values[SSR_ENV_FALLBACK] : 0.0f;
+    const bool views = param == SSR_PAST_VIEW_LIFE || param == SSR_PAST_VIEW_ANGLE || param == SSR_PAST_VIEW_DISTANCE;
+    if (fallback_timing(param) && !views && env < 0.5f)
+        return "Needs Environment fallback.";
+    if (views && env < 1.5f)
+        return "Needs Environment fallback Map + past views.";
     return nullptr;
 }
 

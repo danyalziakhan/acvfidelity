@@ -1,5 +1,5 @@
 // Screen-space sun shadows: the dispatch list of Bend Studio's screen-space shadows, run on the GPU. The light's
-// screen position needs the sun direction and the camera, and here only the GPU has both.
+// screen position needs the sun direction and the camera. Here only the GPU has both.
 //
 // Derived from bend_sss_cpu.h, BuildDispatchList():
 //
@@ -73,7 +73,7 @@ SSSDispatchList sss_build_list(float lp0, float lp1, float lp2, float lp3, int w
     r.light[3] = lp3 > 0 ? 1.0f : -1.0f;
 
     const int light_x = (int)(r.light[0] + 0.5f), light_y = (int)(r.light[1] + 0.5f);
-    // Inclusive bounds relative to the light (min bounds 0, 0; max bounds width, height).
+    // Inclusive bounds relative to the light (min bounds 0, 0 and max bounds width, height).
     int biased[4];
     biased[0] = 0 - light_x;
     biased[1] = -(height - light_y);

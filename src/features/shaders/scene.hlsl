@@ -108,8 +108,8 @@ void CSPrepare(uint3 id : SV_DispatchThreadID)
     LinearDepthOut[id.xy] = dist;
     PyramidOut[id.xy] = sky ? 1.0 : forward_depth(d, reversed);
     // Motion: the game's where bound, else the camera's (sky as a far point).
-    // A camera standing still uses its own motion, which is zero. Photo mode freezes the scene and the game's
-    // vectors there are stale or jitter, which makes wet armor flicker under our reflection. In play the camera
+    // A camera standing still uses its own motion (zero). Photo mode freezes the scene and the game's
+    // vectors there are stale or jitter. That makes wet armor flicker under our reflection. In play the camera
     // always moves a little and the game's vectors are used.
     const float3 p = ray_of(rows(Cam, CAM_INV_VP), uv) * (sky ? 1e5 : dist);
     const float2 camera_motion = uv - reproject(Cam, p).uv;
@@ -207,7 +207,8 @@ void CSCaptureDown(uint3 id : SV_DispatchThreadID)
 // ---------------------------------------------------------------- the temporal accumulation (shared)
 // t0 this frame's signal (premultiplied rgb, a weight), t1 history, t2 history length, t3 linear depth now,
 // t4 linear depth of the previous frame, t5 the shared motion, t7 camera. u0 new history, u1 new length.
-// P0.xy pass size, P0.zw full size, P2.z the linear depth mip that matches the pass size, P1.x minimum blend, P1.y maximum length.
+// P0.xy pass size, P0.zw full size, P2.z the linear depth mip that matches the pass size, P1.x minimum blend,
+// P1.y maximum length.
 
 Texture2D<float4> Signal : register(t0);
 Texture2D<float4> History : register(t1);

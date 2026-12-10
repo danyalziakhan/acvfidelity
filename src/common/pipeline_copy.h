@@ -1,8 +1,7 @@
 #pragma once
 
-// A deep copy of a ReShade pipeline description. It holds the sub-objects and
-// everything their pointers point at. A pipeline can be made again from it
-// with one shader swapped, even after the game's own description is gone.
+// A deep copy of a ReShade pipeline description. It holds the sub-objects and everything their pointers point at. A
+// pipeline can be made again from it with one shader swapped, even after the game's own description is gone.
 
 #include <reshade.hpp>
 

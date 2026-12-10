@@ -9,7 +9,7 @@
 // roughness r = 1 - g and alpha = r^2 here too. Our lobe matches the game's highlight.
 //
 // Output of the final pass (read by the patched lighting at space-2 t14): rgb = reflected color in this frame's
-// exposed units (the lighting divides by its exposure), a = confidence x strength. A miss gives a = 0, so the
+// exposed units (the lighting divides by its exposure), a = confidence x strength. A miss gives a = 0. So the
 // game's probe reflection stays.
 
 #include "common.hlsli"
@@ -82,7 +82,7 @@ float3 march(float3 origin, float3 dir, float2 size, uint steps, uint mips, out 
     const float2 floor_offset = float2(dir.x < 0.0 ? 0.0 : 1.0, dir.y < 0.0 ? 0.0 : 1.0);
     const float2 uv_offset = float2(dir.x < 0.0 ? -0.005 : 0.005, dir.y < 0.0 ? -0.005 : 0.005) / size;
 
-    // First step: to the border of the start texel, so the ray does not hit its own surface.
+    // First step: to the border of the start texel. So the ray does not hit its own surface.
     float2 res = size;
     const float2 border = (floor(origin.xy * res) + floor_offset) / res + uv_offset;
     const float2 tb = border * inv.xy - origin.xy * inv.xy;
@@ -140,8 +140,8 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
     const float fd = Pyramid.Load(int3(full, 0));
     const float3 pos = position_of(inv, uv, device_depth(fd, reversed));
     // Moving things (characters, animals, cloth in wind) have motion beyond the camera's. Ours flickers on wet
-    // armor there. So they fade to the game's probe reflection. Fully ours below 1 px of own motion, fully the probe
-    // from 4 px, a smooth blend between. 1 px leaves room for jitter.
+    // armor there. So they fade to the game's probe reflection. Fully ours below 1 px of own motion and fully the
+    // probe from 4 px. A smooth blend between. 1 px leaves room for jitter.
     float still = 1.0;
     {
         const reprojected cam_only = reproject(Cam, pos);
@@ -242,7 +242,7 @@ void CSSpatial(uint3 id : SV_DispatchThreadID)
     const float2 scale = float2(P0.zw) / float2(P0.xy);
     const uint2 full = min(uint2(id.xy * scale), P0.zw - 1);
     const float4 nr = Normals.Load(int3(full, 0));
-    // P2.z is 0 at three quarters. No depth mip matches, so it reads full resolution at the mapped pixel.
+    // P2.z is 0 at three quarters. No depth mip matches. So it reads full resolution at the mapped pixel.
     const float d = LinearDepth.Load(int3(P2.z == 0 ? full : id.xy, P2.z));
     float4 sum = Accumulated[id.xy];
     const float radius = P1.x * saturate(nr.w) / scale.x;

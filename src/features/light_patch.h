@@ -4,16 +4,19 @@
 #include <cstdint>
 #include <vector>
 
-// The game's scene lighting is a family of full-screen pixel shaders, one per
-// tile class, 528 of them. They are patched by pattern, not by offset. Only a
-// shader that passes every check is changed.
+// The game's scene lighting is a family of full-screen pixel shaders, one per tile class, 528 of them. They are patched
+// by pattern, not by offset. Only a shader that passes every check is changed.
 
 struct light_values
 {
     float blend = 0.0f;     // baked shade blend, the game's 0
     float sun = 0.0f;       // sunlight occlusion, the game's 0
     float sun_power = 3.0f; // the AO's power in sunlight occlusion
-    float bounce = 1.0f;    // the game's 1
+    float bounce = 1.0f;    // bounce light by day, the game's 1
+    // Bounce light at night, the game's 1. Equal to bounce: bounce applies as before. Otherwise the scale is
+    // n + w (d - n), w the sky light's day weight (saved into pr.temps + 14, as for ssil_day). A path that reads no
+    // sky light before the bounce gets d.
+    float bounce_night = 1.0f;
     float sky = 1.0f;       // sky light by day, the game's 1
     float sky_night = 1.0f; // sky light at night, the game's 1
     float contact = 1.0f;   // the game's 1
@@ -28,16 +31,23 @@ struct light_values
     // (rgb, a) read from that texture. n_occ is the game's bounce after its occlusion, copied where the game adds it.
     // The game's occlusion is min(M, A) (M the multi-bounce material AO, A the screen AO), times a class factor in
     // some variants. The ratio keeps that factor. Our visibility V = a - 1 takes the place of A. Where that min is not
-    // found the ambient gets rgb / E only. a = 0 where we have nothing, which keeps X. The ambient gain after the site
+    // found the ambient gets rgb / E only. a = 0 where we have nothing. That keeps X. The ambient gain after the site
     // does not scale ours (see gain_edits).
     uint32_t ssil = 0;
     // With ssil: where the game lifts its AO toward 1 (A' = w (1 - A) + A, the puddle lift), V takes the same lift,
     // V' = w (1 - V) + V, before the ratio. w is saved at the game's lift into pr.temps + 13.
     bool ssil_wet = false;
+    // With ssil: our light times n + w (d - n), w the sky light's day weight at the pixel (saved into pr.temps + 14
+    // where the sky light is read). 1 and 1 leave the patch as it was. A path that reads no sky light gets d.
+    float ssil_day = 1.0f, ssil_night = 1.0f;
     // Specular occlusion, with ssr2: the game's probe reflection P is multiplied by f = sat(1 - x) before our blend.
     // x comes from our texture at space-2 t12. It is the share of the reflection lobe the indirect lighting's bitmask
     // finds occluded, times strength, and 0 where none. P' = P f + c (S / E - P f). Only darkens.
     bool spec_occ = false;
+    // Directional sky light, with ssil: the ambient's SH (the probe bounce and the sky light) is evaluated at the
+    // normal + xyz of our texture at space-2 t11 (strength x the offset toward the open directions, 0 where none).
+    // The normal is put back before the ambient site. A variant whose SH block can't take it keeps its normal.
+    bool dir_occ = false;
     // Screen-space sun shadows: the space-2 register of our sun occlusion texture, 0 for none. At the sun shadow site
     // (min with CB0[0][99].x) the shadow S becomes min(S, sat(1 - o)), o = x of that texture at the pixel. A null view
     // (o = 0) changes nothing.
@@ -66,8 +76,17 @@ struct light_support
     long wet_at = -1;              // the game's AO lift mad (A' = w (1 - A) + A), -1 none
     int wet_op = 0;                // its operand holding w (1 or 2), 0 when 1 - A is not found
     bool wet_in = false;           // light_values::ssil_wet is in
+    bool sky_w_in = false;         // the sky light edit also saves its weight w for our day and night scale
+    bool ssil_sky_in = false;      // light_values::ssil_day and ssil_night are in
+    bool bounce_night_in = false;  // light_values::bounce_night is in (bounce and bounce_night differ)
+    // Planning state of the sky light's day weight w: its start value is in. The sky light sites before this
+    // index save it (sky_w_in: every site does).
+    bool sky_w_start = false;
+    size_t sky_w_upto = 0;
     bool gain_in = false;          // ours is kept out of the ambient gain after the site
     bool spec_occ_in = false;      // the specular occlusion multiply at the reflection edit
+    bool dir_occ_in = false;       // light_values::dir_occ is in
+    const char *dir_occ_missing = nullptr; // why it is not in (with ssil and dir_occ)
     const char *sss_missing = nullptr; // why the screen-space sun shadow can't go in (checked with its register)
     bool sss_in = false;               // light_values::sss is in
 };
@@ -79,6 +98,8 @@ const uint32_t LIGHT_SSIL_REGISTER = 15;
 // Specular occlusion: space-2 t12, inside the table, declared by none of the 528 variants (they declare t1, t2, t3, t5,
 // t13, t17..t21 of space 2).
 const uint32_t LIGHT_SPEC_OCC_REGISTER = 12;
+// Directional sky light: space-2 t11, inside the table, declared by none of the 528 variants.
+const uint32_t LIGHT_DIR_OCC_REGISTER = 11;
 // Space-2 u0: the lighting's root signature has it in the space-2 table. No variant declares a UAV.
 const uint32_t LIGHT_SSR2_GLOSS_UAV = 0;
 // light_support::ssr2_missing for a variant with no probe reflection at all (nothing to replace).

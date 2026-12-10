@@ -6,6 +6,8 @@
 #include "default_ini.h" // acvfidelity.ini from the repository, built in
 #include "log.h"
 
+#include <reshade.hpp>
+
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -34,6 +36,22 @@ void config_open()
             fwrite(DEFAULT_INI, 1, sizeof(DEFAULT_INI) - 1, file);
             fclose(file);
         }
+    }
+    // The profile functions read a UTF-8 byte order mark as part of the first section's name. It goes.
+    else if (FILE *file = _wfopen(g_path.c_str(), L"rb"))
+    {
+        std::string text;
+        char buf[4096];
+        for (size_t n; (n = fread(buf, 1, sizeof(buf), file)) > 0;)
+            text.append(buf, n);
+        fclose(file);
+        if (text.compare(0, 3, "\xEF\xBB\xBF") == 0)
+            if (FILE *out = _wfopen(g_path.c_str(), L"wb"))
+            {
+                fwrite(text.data() + 3, 1, text.size() - 3, out);
+                fclose(out);
+                dd_log(reshade::log::level::info, "acvfidelity.ini: UTF-8 byte order mark removed");
+            }
     }
 }
 
@@ -93,6 +111,15 @@ bool config_section(const char *section, std::vector<std::pair<std::string, std:
         lines.emplace_back(key, value);
     }
     return true;
+}
+
+void config_set_text(const char *section, const char *key, const char *value)
+{
+    const int size = MultiByteToWideChar(CP_UTF8, 0, value, -1, nullptr, 0);
+    std::wstring text(size_t(size > 0 ? size : 1), wchar_t(0));
+    if (size > 0)
+        MultiByteToWideChar(CP_UTF8, 0, value, -1, text.data(), size);
+    WritePrivateProfileStringW(wide(section).c_str(), wide(key).c_str(), text.c_str(), g_path.c_str());
 }
 
 void config_remove_section(const char *section)

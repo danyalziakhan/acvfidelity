@@ -1,16 +1,16 @@
 #pragma once
 
-// Our textures that were replaced while the game runs (a new size or format). Lists recorded before the replacement
-// may still read the old texture on the GPU, so it is released only once the GPU has finished a list recorded MARGIN
-// frames after it was replaced, and at least MIN_FRAMES presents later.
+// Our textures that were replaced while the game runs (a new size or format). Lists recorded before the replacement may
+// still read the old texture on the GPU. So it is released only once the GPU has finished a list recorded MARGIN frames
+// after it was replaced. It also waits at least MIN_FRAMES presents.
 //
 // Each record of our passes ends with a WriteBufferImmediate MARKER_OUT of its frame count + 1 into a mapped readback
-// word. MARKER_OUT writes after every earlier command of that list, and the game's lists run in order on its queue.
+// word. MARKER_OUT writes after every earlier command of that list. The game's lists run in order on its queue.
 // Nothing is released before a marker lands. Without ID3D12GraphicsCommandList2 or the readback word nothing ever is
-// (as before: kept until the device goes). Tested on WARP.
+// (kept until the device goes). Tested on WARP.
 //
 // signal() at each present puts a fence of the frame count + 1 on the present queue, after every list of that frame.
-// It counts as that frame's marker, so textures dropped while none of our passes record are still released.
+// It counts as that frame's marker. So textures dropped while none of our passes record are still released.
 
 #include <d3d12.h>
 

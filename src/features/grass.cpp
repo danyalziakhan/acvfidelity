@@ -70,8 +70,8 @@ bool grass_apply(uintptr_t lod_object, float multiplier)
     uintptr_t targets[MAX_GRIDS];
     float values[MAX_GRIDS];
     int count = 0;
-    // The main and long-range grids follow at 0.5x a second while grass is raised, so a switch never changes the
-    // loaded range in one step. When grass drops to 1.0 on a load, they return to 1.0 at once.
+    // The main and long-range grids follow at 0.5x a second while grass is raised. So a switch never changes the loaded
+    // range in one step. When grass drops to 1.0 on a load, they return to 1.0 at once.
     static float stream_now = 1.0f;
     static auto last = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();

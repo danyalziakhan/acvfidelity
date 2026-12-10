@@ -1,22 +1,19 @@
-// The AO shaders are recognized by size and checksum. Only those exact builds
-// are ever changed. Each place a setting lives is also checked against the
-// game's code first.
+// The AO shaders are recognized by size and checksum. Only those exact builds are ever changed. Each place a setting
+// lives is also checked against the game's code first.
 //
-// In GTAO, five literals make up the sample count: the slice count, the angle
-// between slices, the step count, the step length and the average over the
-// slices. The power, radius, falloff, pixel limits and distance are constant
-// buffer reads. Each becomes a literal. No-ops pad it to keep the code size.
-// In the blurs the neighbor offsets and the depth weight are literals already.
+// In GTAO, five literals make up the sample count: the slice count, the angle between slices, the step count, the step
+// length and the average over the slices. The power, radius, falloff, pixel limits and distance are constant buffer
+// reads. Each becomes a literal. No-ops pad it to keep the code size. In the blurs the neighbor offsets and the depth
+// weight are literals already.
 //
 // Sample spread, min offset, min visibility and far occluder fade follow ideas from Intel's XeGTAO
 // (https://github.com/GameTechDev/XeGTAO) and BaBa's XeGTAO for ReShade
 // (https://github.com/BarbatosAWLS/Reshade-Shaders/blob/main/Shaders/BaBa_XeGTAO.fx).
 //
-// Copies are made on the game's root signature when the game creates its
-// pipelines and whenever a setting changes. A copy is bound right after the
-// game binds its own. Nothing has to be restored after it. The game binds the
-// next pipeline it needs itself. Copies live until the game destroys its own
-// pipeline because recorded command lists may still use an older one.
+// Copies are made on the game's root signature when the game creates its pipelines and whenever a setting changes. A
+// copy is bound right after the game binds its own. Nothing has to be restored after it. The game binds the next
+// pipeline it needs itself. Copies live until the game destroys its own pipeline because recorded command lists may
+// still use an older one.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -74,9 +71,8 @@ const size_t AT_POWER = 0x19e4;
 const uint32_t POWER_GAME[9] = {0x9000038, 0x100042, 0, 0x10002a, 0, 0x30800a, 1, 0, 2};
 const uint32_t NOP = 0x100003a;
 
-// A constant buffer read that becomes a literal. The instruction is rewritten
-// with an immediate and padded with no-ops to its old length. The game's
-// tokens are checked first.
+// A constant buffer read that becomes a literal. The instruction is rewritten with an immediate and padded with no-ops
+// to its old length. The game's tokens are checked first.
 struct cb_site
 {
     size_t at;
@@ -107,8 +103,8 @@ const cb_site SITE_FALLOFF_SCALE[2] = {
      {0x7002038, 0x100082, 4, 0x10003a, 4, 0x4001, LIT}, 6},
     {0x10c4, 9, {0x9002038, 0x100082, 4, 0x10003a, 4, 0x30801a, 1, 0, 4},
      {0x7002038, 0x100082, 4, 0x10003a, 4, 0x4001, LIT}, 6}};
-// add r0.x, r0.x, -CB1[0][2].z and mul_sat r0.x, r0.x, CB1[0][2].w: the
-// fade toward the max distance (start, 1 / length).
+// add r0.x, r0.x, -CB1[0][2].z and mul_sat r0.x, r0.x, CB1[0][2].w: the fade toward the max distance
+// (start, 1 / length).
 const cb_site SITE_FADE_START = {0x1a38, 10, {0xa000000, 0x100012, 0, 0x10000a, 0, 0x8030802a, 0x41, 1, 0, 2},
                                  {0x7000000, 0x100012, 0, 0x10000a, 0, 0x4001, LIT}, 6};
 const cb_site SITE_FADE_SCALE = {0x1a60, 9, {0x9002038, 0x100012, 0, 0x10000a, 0, 0x30803a, 1, 0, 2},
@@ -116,14 +112,11 @@ const cb_site SITE_FADE_SCALE = {0x1a60, 9, {0x9002038, 0x100012, 0, 0x10000a, 0
 // max r0.z, r0.z, l(5): smallest radius in pixels. Already a literal.
 const size_t AT_MIN_PIXELS = 0x7bc + 6 * 4;
 
-// The AO blur runs two passes over 4 neighbors each, at -2, -1, 1 and 2
-// pixels. Neighbors are weighted down by depth difference x40. The horizontal
-// pass is 2028F85040544798 (uint to uint) and the vertical one
-// 4E503DE13B6BD3D0 (uint to unorm). The offsets sit in
-// iadd r2.xyzw, vThreadID.xyxy, l(...) at 0x40c (-1, -2) and 0xcd8 (2, 1).
-// They are tokens 5 and 7 (x) in the horizontal pass and 6 and 8 (y) in the
-// vertical one. The depth weight is token 6 of a mul_sat at four places in
-// both.
+// The AO blur runs two passes over 4 neighbors each, at -2, -1, 1 and 2 pixels. Neighbors are weighted down by depth
+// difference x40. The horizontal pass is 2028F85040544798 (uint to uint) and the vertical one 4E503DE13B6BD3D0 (uint to
+// unorm). The offsets sit in iadd r2.xyzw, vThreadID.xyxy, l(...) at 0x40c (-1, -2) and 0xcd8 (2, 1). They are tokens 5
+// and 7 (x) in the horizontal pass and 6 and 8 (y) in the vertical one. The depth weight is token 6 of a mul_sat at
+// four places in both.
 struct blur_desc
 {
     size_t size;
@@ -166,9 +159,8 @@ const pow_site BLUR_NORMAL[2][4] = {
 // The current values, under g_lock.
 float g_values[AO_PARAMS];
 
-// The game may create its AO pipeline more than once: one per root signature
-// or after a device reset. The bind event reads `game` and `active` without
-// a lock. Everything else changes under g_lock.
+// The game may create its AO pipeline more than once: one per root signature or after a device reset. The bind event
+// reads `game` and `active` without a lock. Everything else changes under g_lock.
 enum class kind
 {
     ao,
@@ -184,13 +176,13 @@ struct slot
     pipeline_layout layout = {0};
     std::vector<uint8_t> code;
     std::vector<uint64_t> made; // every copy not destroyed yet, the active one included
-    // The values the active copy was made for, so an unrelated change doesn't make it again.
+    // The values the active copy was made for. An unrelated change doesn't make it again.
     float built[AO_PARAMS] = {};
     bool built_valid = false;
     // Copies replaced by a newer one, and the frame after which they are destroyed. Command lists the game
     // recorded with them may still run for a few frames.
     std::vector<std::pair<uint64_t, uint64_t>> retired;
-    std::atomic<uint64_t> foliage{0}; // the copy with the foliage rule, bound by the scene hook; 0: none
+    std::atomic<uint64_t> foliage{0}; // the copy with the foliage rule, bound by the scene hook. 0: none
 };
 std::atomic<int> g_foliage_copies{0};
 // Frames since start, counted at present. Replaced copies wait this many frames before they are destroyed.
@@ -263,7 +255,7 @@ bool all_game_values(const float *v, int from, int to)
 bool make_blur_copy(std::vector<uint8_t> &code, const blur_desc &blur, const float *v)
 {
     // Below 1 the neighbors stay 1 pixel away and their weights shrink: 0 is no blur, 1 the game's. Each pass has the
-    // pixel (weight 1) and 4 neighbors (up to 1 each), so the pixel's share is 1 / (1 + 4 k). k = 0.2 w / (1 - 0.8 w)
+    // pixel (weight 1) and 4 neighbors (up to 1 each). So the pixel's share is 1 / (1 + 4 k). k = 0.2 w / (1 - 0.8 w)
     // makes that share fall linearly from 1 to the game's 0.2 as w goes from 0 to 1. From 1 the value is the spacing
     // in whole pixels.
     const float w = std::clamp(v[AO_BLUR_WIDTH], 0.0f, 4.0f);
@@ -427,10 +419,9 @@ const uint32_t BM_BACK[39] = {
     0x0010002a, 0x00000008, 0x07000038, 0x00100022, 0x00000005, 0x0010001a, 0x00000005, 0x0010002a, 0x00000008,
 };
 const int BM_BACK_SLOTS[3] = {8, 15, 17};
-// Bitmask thickness per distance: each sample counts as at most k times
-// its distance |d| deep, t' = min(t, k |d|). A grass stem 3 cm from the pixel doesn't mark sectors down to the
-// hemisphere's edge. Occluders farther than t / k keep the full thickness.
-// The back cosine for t' (slots: k, t). r10.xy, so dcl_temps 11.
+// Bitmask thickness per distance: each sample counts as at most k times its distance |d| deep, t' = min(t, k |d|). A
+// grass stem 3 cm from the pixel doesn't mark sectors down to the hemisphere's edge. Occluders farther than t / k keep
+// the full thickness. The back cosine for t' (slots: k, t). r10.xy. So dcl_temps 11.
 const uint32_t BM_BACK_K[69] = {
     0x07000038, 0x00100012, 0x0000000a, 0x0010003a, 0x00000004, 0x00004001, 0x40a00000, 0x07000033, 0x00100012, 0x0000000a,
     0x0010000a, 0x0000000a, 0x00004001, 0x40400000, 0x0a000032, 0x00100022, 0x00000005, 0x0010000a, 0x00000005, 0x0010003a,
@@ -460,10 +451,10 @@ const size_t BM_AT_MARK[2] = {0xe0c, 0x10e8};
 const size_t BM_AT_END = 0x1150;
 // div r5.x, r5.x, r4.w: the horizon cosine of a side, at AT_DISTANCE.
 const uint32_t BM_GAME_DIV[7] = {0x0700000E, 0x00100012, 5, 0x0010000A, 5, 0x0010003A, 4};
-// Foliage thickness. The game's AO pass reads only depth and normals, so the foliage copy declares the G-buffer's
-// albedo at space-4 t2 (and t3, as the bound table has it) after T1. After each side's depth load
-// (ld r4.w, r5|r6.xyzw, T0[0].yzwx) r16.x becomes the sample's thickness share: its albedo id (w x 255, read at 2x the
-// half-res sample) is 1, the foliage class, or not. The back cosine's capped thickness r10.x is multiplied by it.
+// Foliage thickness. The game's AO pass reads only depth and normals. So the foliage copy declares the G-buffer's
+// albedo at space-4 t2 (and t3, as the bound table has it) after T1. After each side's depth load (ld r4.w, r5|r6.xyzw,
+// T0[0].yzwx) r16.x becomes the sample's thickness share: its albedo id (w x 255, read at 2x the half-res sample) is 1,
+// the foliage class, or not. The back cosine's capped thickness r10.x is multiplied by it.
 const size_t BM_AT_LD[2] = {0xc68, 0xf44};
 const uint32_t BM_GAME_LD0[8] = {0x0800002d, 0x00100082, 4, 0x00100e46, 5, 0x00207396, 0, 0};
 const uint32_t BM_GAME_LD1[8] = {0x0800002d, 0x00100082, 4, 0x00100e46, 6, 0x00207396, 0, 0};
@@ -475,7 +466,7 @@ const uint32_t FL_DECLS[14] = {
 };
 // ishl r16.xy, r5.xyxx, l(1, 1, 0, 0); mov r16.zw, l(0, 0, 0, 0); ld r16.x, r16.xyzw, T2[2].wwww;
 // mad r16.x, r16.x, l(255), l(0.5); ftou r16.x, r16.x; ieq r16.x, r16.x, l(1);
-// movc r16.x, r16.x, l(share), l(1). Token 4: the side's register, FL_SHARE_SLOT: the share.
+// movc r16.x, r16.x, l(share), l(1). Token 4: the side's register. FL_SHARE_SLOT: the share.
 const uint32_t FL_SAMPLE[56] = {
     0x0a000029, 0x00100032, 16, 0x00100046, 5, 0x00004002, 1, 1, 0, 0,
     0x08000036, 0x001000c2, 16, 0x00004002, 0, 0, 0, 0,
@@ -658,8 +649,8 @@ bool make_ao_copy(std::vector<uint8_t> &code, const float *v, bool foliage = fal
         }
         if (bitmask)
         {
-            // The back cosine goes right after the divide. Far occluder fade goes in at the same place above, so
-            // this lands ahead of it.
+            // The back cosine goes right after the divide. Far occluder fade goes in at the same place above. So this
+            // lands ahead of it.
             if (memcmp(code.data() + AT_DISTANCE[k], BM_GAME_DIV, sizeof(BM_GAME_DIV)) != 0)
                 return false;
             const double t = v[AO_THICKNESS];
@@ -722,9 +713,8 @@ bool make_ao_copy(std::vector<uint8_t> &code, const float *v, bool foliage = fal
     }
     if (bitmask)
     {
-        // mov r7.yzw, l(0, -1000, -1000, 0) becomes the slice setup. The normal projection moves ahead of the
-        // steps because the sectors are laid out around it. The mapping terms, a clear mask and the step counter
-        // follow.
+        // mov r7.yzw, l(0, -1000, -1000, 0) becomes the slice setup. The normal projection moves ahead of the steps
+        // because the sectors are laid out around it. The mapping terms, a clear mask and the step counter follow.
         if (memcmp(code.data() + AT_DIRECTION_START, DIRECTION_START, sizeof(DIRECTION_START)) != 0)
             return false;
         std::vector<uint32_t> setup;
@@ -761,14 +751,14 @@ void retire_active(slot &s)
         s.retired.push_back({old, g_frame.load() + RETIRE_FRAMES});
 }
 
-// Under g_lock. Makes the copy for the current values. Goes back to the
-// game's own shader when all the values it carries are the game's.
+// Under g_lock. Makes the copy for the current values. Goes back to the game's own shader when all the values it
+// carries are the game's.
 void apply_to(slot &s)
 {
     const float *v = g_values;
     const bool blur = s.what != kind::ao;
-    // The values this shader carries: the blur's or the AO pass's. The lighting's are light.cpp's.
-    const int from = blur ? AO_BLUR_WIDTH : 0, to = blur ? AO_LIGHT_FIRST : AO_BLUR_WIDTH;
+    // The values this shader carries: the blur's or the AO pass's.
+    const int from = blur ? AO_BLUR_WIDTH : 0, to = blur ? AO_BLUR_NORMAL + 1 : AO_BLUR_WIDTH;
     bool same = s.built_valid;
     for (int i = from; i < to && same; ++i)
         same = s.built[i] == v[i];
@@ -803,7 +793,7 @@ void apply_to(slot &s)
         return;
     }
     s.made.push_back(copy.handle);
-    // In one step, so a bind on another thread gets either the old copy or the new one.
+    // In one step. A bind on another thread gets either the old copy or the new one.
     const uint64_t old = s.active.exchange(copy.handle);
     if (old != 0)
         s.retired.push_back({old, g_frame.load() + RETIRE_FRAMES});
@@ -958,8 +948,7 @@ void on_destroy_pipeline(device *dev, pipeline pipe)
         s.active = 0;
         if (s.foliage.exchange(0) != 0)
             --g_foliage_copies;
-        // Lists the game recorded with the copies have run by the time it
-        // destroys its own pipeline.
+        // Lists the game recorded with the copies have run by the time it destroys its own pipeline.
         for (uint64_t handle : s.made)
             dev->destroy_pipeline({handle});
         s.made.clear();
@@ -1037,8 +1026,6 @@ const param_def AO_DEFS[AO_PARAMS] = {
     {"BlurNormal", "Blur normal edge", "How sharply changes in surface direction stop the blur. The game uses 4.\n"
      "Higher keeps creases and corners crisp. Lower blurs across them.",
      4, 0.5f, 32, "%.1f", false, true, false},
-    {"BounceLight", "Bounce light", "Raises the game's ambient light in shade. The game uses 1.",
-     1, 0.5f, 3, "%.2f", false, false, false},
     {"SunlightOcclusion", "Sunlight occlusion", "Lets AO dim sunlight at plant bases and in gaps between stones.\n"
      "The game uses 0 and keeps AO out of sunlight.",
      0, 0, 1, "%.2f", false, false, false},
@@ -1048,13 +1035,8 @@ const param_def AO_DEFS[AO_PARAMS] = {
     {"BakedShadeBlend", "Baked shade blend", "Combines AO with the material's own baked shade instead of keeping only\n"
      "the darker one. The game uses 0.",
      0, 0, 1, "%.2f", false, false, false},
-    {"SkyLightDay", "Sky light (day)", "Strength of the sky's light in shade by day. The game uses 1.\n"
-     "It fades to the night value at dusk.",
-     1, 0.5f, 2, "%.2f", false, false, false},
     {"ContactShadow", "Contact shadow strength", "How dark the game's contact shadows get. The game uses 1.",
      1, 0, 2, "%.2f", false, false, true},
-    {"SkyLightNight", "Sky light (night)", "Strength of the sky's light in shade at night. The game uses 1.",
-     1, 0.5f, 2, "%.2f", false, false, false},
     {"Method", "Method", "Horizon-based is the game's own AO. Visibility bitmask lets light pass behind thin things\n"
      "like grass and poles. They cast fewer halos.",
      0, 0, 1, "%.0f", true, false, false},
@@ -1065,18 +1047,18 @@ const param_def AO_DEFS[AO_PARAMS] = {
      "Near objects count as thinner: at most this many times their distance from the shaded spot.\n"
      "Lower lets light into dense grass and bushes. 0 is off.",
      0, 0, 4, "%.2f", false, false, false},
-    {"FoliageThickness", "Foliage thickness", "How thick grass, bushes and leaves count as, a share of Bitmask\n"
+    {"FoliageThickness", "Foliage thickness", "How thick grass, bushes and leaves count. It is a share of Bitmask\n"
      "thickness. Lower gives fewer halos around plants. 1 treats them like everything else.",
      1, 0.1f, 1, "%.2f", false, false, false},
 };
 
-// Lighting: bounce, sunlight occlusion, its curve, baked shade blend, sky light by day, contact shadow strength,
-// sky light at night, then the method, the bitmask thickness and its cap per distance.
+// After the blur: sunlight occlusion, its curve, baked shade blend and contact shadow strength (the lighting's use
+// of the AO), then the method, the bitmask thickness, its cap per distance and the foliage share.
 const float AO_PRESET_VALUES[PRESETS][AO_PARAMS] = {
-    {2, 5, 100, 2, 0.5f, 1, 5, 128, 256, 1, 0, 0, 0, 1, 40, 4, 1, 0, 3, 0, 1, 1, 1, 0, 0.1f, 0, 1},
-    {3, 10, 100, 2, 0.67f, 1, 5, 213, 512, 2.2f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.08f, 0.27f, 3, 0.75f, 1.12f, 1, 1.17f, 1, 0.45f, 0.70f, 0.5f},
-    {4, 20, 100, 2, 0.83f, 1, 5, 299, 768, 1.8f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 1.12f, 0.32f, 3, 0.75f, 1.20f, 1, 1.27f, 1, 0.4f, 0.60f, 0.5f},
-    {5, 30, 100, 2, 1.0f, 1, 5, 384, 1024, 1.8f, 1.3f, 0.03f, 0.75f, 0.15f, 40, 16, 1.15f, 0.38f, 3, 0.75f, 1.24f, 1, 1.33f, 1, 0.35f, 0.50f, 0.5f},
+    {2, 5, 100, 2, 0.5f, 1, 5, 128, 256, 1, 0, 0, 0, 1, 40, 4, 0, 3, 0, 1, 0, 0.1f, 0, 1},
+    {3, 10, 100, 2, 0.67f, 1, 5, 213, 512, 2.2f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 0.27f, 3, 0.75f, 1, 1, 0.45f, 0.70f, 0.5f},
+    {4, 20, 100, 2, 0.83f, 1, 5, 299, 768, 1.8f, 1.3f, 0.03f, 0, 0.15f, 40, 16, 0.32f, 3, 0.75f, 1, 1, 0.4f, 0.60f, 0.5f},
+    {5, 30, 100, 2, 1.0f, 1, 5, 384, 1024, 1.8f, 1.3f, 0.03f, 0.75f, 0.15f, 40, 16, 0.38f, 3, 0.75f, 1, 1, 0.35f, 0.50f, 0.5f},
 };
 
 void ao_register()
@@ -1101,7 +1083,6 @@ void ao_unregister()
 
 void ao_set(const float values[AO_PARAMS])
 {
-    float clamped[AO_PARAMS];
     {
         std::lock_guard lock(g_lock);
         bool same = true;
@@ -1110,14 +1091,12 @@ void ao_set(const float values[AO_PARAMS])
             const float v = std::clamp(values[i], AO_DEFS[i].min, AO_DEFS[i].max);
             same &= g_values[i] == v;
             g_values[i] = v;
-            clamped[i] = v;
         }
         static bool first = true;
         if (same && !first)
             return;
         first = false;
     }
-    light_set(clamped);
     apply_all();
 }
 

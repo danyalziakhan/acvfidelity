@@ -27,7 +27,7 @@ float3 position_at(uint2 p, float2 size)
 }
 
 // P0.xy trace size. P1.x the copy's Smoothing, P1.y its Distance smoothing, P1.z its Far ripple detail (below 0: the
-// game's live constant, which the copy reads then). The ray is stored as the trace marches it: never downward.
+// game's live constant, read by the copy then). The ray is stored as the trace marches it: never downward.
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(8, 8, 1)]
 void CSRayInfo(uint3 id : SV_DispatchThreadID)

@@ -1,8 +1,8 @@
 # ACV Fidelity
 
 ReShade add-on that takes Assassin's Creed Valhalla's graphics past the game's highest settings. It covers level
-of detail, ambient occlusion, indirect lighting, sun shadows and reflections. It works inside the game's own renderer and
-changes the game's own shaders. The game's art direction is kept.
+of detail, ambient occlusion, sky and ambient light, indirect lighting, sun shadows and reflections. It works inside
+the game's own renderer and changes the game's own shaders. The game's art direction is kept.
 
 ## What it does
 
@@ -12,6 +12,8 @@ changes the game's own shaders. The game's art direction is kept.
 - **Ambient occlusion.** Contact shade under objects and in corners is fuller and steadier. In the Fidelity presets
   light passes behind grass and thin plants, so they leave fewer dark halos. Shade also reaches sunlit spots such
   as plant bases and gaps between stones. Far trees and hills keep their shade up to 1 km.
+- **Sky and ambient light.** Shade gets a little more bounce light by day and less at night. The sky light has its
+  own value by day and at night too. Sky and bounce light come more from where a spot is open.
 - **Indirect lighting.** Light bounces from nearby surfaces into shade and takes on their color. It matches the
   ambient occlusion, because both see the same surroundings.
 - **Screen-space shadows.** They add the sun shadows the game's shadow maps miss. Contact shadows stay sharp where
@@ -84,12 +86,12 @@ sections start folded. Click a section's name to open it. Settings that don't ap
 
 **Ambient occlusion**
 
-| Preset | Method | Bitmask thickness | Bounce light | Sky light day / night | Sunlight occlusion | Directions x steps | Max radius | Max distance | Falloff start |
-|---|---|---|---|---|---|---|---|---|---|
-| Game | Horizon-based | - | 1.00 | 1.00 / 1.00 | 0 | 2 x 5 | 128 px | 256 m | 0.50 |
-| Fidelity I | Visibility bitmask | 0.45 m | 1.08 | 1.12 / 1.17 | 0.27 | 3 x 10 | 213 px | 512 m | 0.67 |
-| Fidelity II | Visibility bitmask | 0.40 m | 1.12 | 1.20 / 1.27 | 0.32 | 4 x 20 | 299 px | 768 m | 0.83 |
-| Fidelity III | Visibility bitmask | 0.35 m | 1.15 | 1.24 / 1.33 | 0.38 | 5 x 30 | 384 px | 1024 m | 1.00 |
+| Preset | Method | Bitmask thickness | Sunlight occlusion | Directions x steps | Max radius | Max distance | Falloff start |
+|---|---|---|---|---|---|---|---|
+| Game | Horizon-based | - | 0 | 2 x 5 | 128 px | 256 m | 0.50 |
+| Fidelity I | Visibility bitmask | 0.45 m | 0.27 | 3 x 10 | 213 px | 512 m | 0.67 |
+| Fidelity II | Visibility bitmask | 0.40 m | 0.32 | 4 x 20 | 299 px | 768 m | 0.83 |
+| Fidelity III | Visibility bitmask | 0.35 m | 0.38 | 5 x 30 | 384 px | 1024 m | 1.00 |
 
 Sample spread is 2.2 in Fidelity I and 1.8 in II and III. Far occluder fade is 0 in Fidelity I and II and 0.75 in
 III. Bitmask thickness per distance is 0.70 in Fidelity I, 0.60 in II and 0.50 in III. Every Fidelity preset uses
@@ -110,9 +112,6 @@ visibility 0.03. Strength and Radius stay at the game's values.
 - **Foliage thickness** makes grass, bushes and leaves count as thinner than other things, as a share of Bitmask
   thickness. Lower gives fewer dark halos around plants and lighter ground between them. 1 treats them like
   everything else. The indirect lighting uses it too. It is grayed out with Horizon-based.
-- **Bounce light** raises the game's ambient light in shade.
-- **Sky light (day)** and **Sky light (night)** set the sky's light in shade. The add-on reads how bright the
-  sky is and blends between the two at dusk and dawn.
 - **Sunlight occlusion** lets AO dim sunlight where it is strong. It shows at plant bases and in gaps between
   stones. The game keeps AO out of sunlight.
 - **Baked shade blend** combines AO with the material's own baked shade instead of keeping only the darker one.
@@ -133,18 +132,37 @@ visibility 0.03. Strength and Radius stay at the game's values.
 - **Min offset** keeps the first step off the pixel itself so surfaces don't shade themselves.
 - **Min visibility** limits how dark shade can get. It prevents pitch black spots in tight gaps.
 
+**Sky and ambient light**
+
+| Preset | Bounce light day / night | Sky light day / night | Directional sky light |
+|---|---|---|---|
+| Game | 1.00 / 1.00 | 1.00 / 1.00 | 0 (off) |
+| Fidelity I | 1.08 / 0.77 | 1.12 / 0.80 | 0.50 |
+| Fidelity II | 1.12 / 0.70 | 1.20 / 0.75 | 0.50 |
+| Fidelity III | 1.15 / 0.65 | 1.24 / 0.70 | 0.50 |
+
+- **Bounce light (day)** and **Bounce light (night)** set the game's bounce light in shade. They blend at dusk and
+  dawn together with the sky light. The presets lower it at night.
+- **Sky light (day)** and **Sky light (night)** set the sky's light in shade. The add-on reads how bright the
+  sky is and blends between the two at dusk and dawn.
+- **Directional sky light** makes sky and bounce light come from where the surroundings are open rather than
+  evenly. Surfaces facing an opening get more of it and those facing a wall get less. It needs the indirect
+  lighting with 2 or more directions and is grayed out without it.
+
 **Indirect lighting**
 
-| Preset | Strength | Radius | Directions x steps |
+| Preset | Strength day / night | Radius | Directions x steps |
 |---|---|---|---|
 | Game | 0 (off) | - | - |
-| Fidelity I | 2.80 | 2 m | 2 x 16 |
-| Fidelity II | 2.30 | 3 m | 2 x 32 |
-| Fidelity III | 2.00 | 4 m | 2 x 48 |
+| Fidelity I | 2.80 / 3.60 | 2 m | 2 x 16 |
+| Fidelity II | 2.30 / 3.00 | 3 m | 2 x 32 |
+| Fidelity III | 2.00 / 2.60 | 4 m | 2 x 48 |
 
-- **Strength** is how strongly nearby surfaces light each other. It goes from 0.1 to 10. The Game preset turns
-  it off. When it is on, it also takes over from the game's screen-space AO in shade. Both then use the same view of
-  what blocks the light.
+- **Strength (day)** is how strongly nearby surfaces light each other. It goes from 0.1 to 10. The Game preset
+  turns it off. When it is on, it also takes over from the game's screen-space AO in shade. Both then use the same
+  view of what blocks the light.
+- **Strength (night)** is the same at night. It blends with the day value at dusk and dawn, together with the sky
+  light. The presets use a higher value at night.
 - **Radius** is how far a surface may be to light a spot. Larger costs more GPU time.
 - **Directions** and **Steps** set how many samples each pixel takes. More gives steadier light and costs more
   GPU time.
@@ -210,7 +228,9 @@ Every Fidelity preset uses Ray spread 1.00, Brightness cap 128 and Specular occl
 | Fidelity III | 0.70 | 0 | 0.85 | 60° | 4096 | 4 | 1.0 | 0.010 | 0.50 | Full | - | - |
 
 Every Fidelity preset also uses Far reflection Ripples, Edge sharpness top and bottom 1.5, Noise spread 128,
-Skip empty steps, Fill misses 1.00 and Sharp in motion.
+Skip empty steps, Fill misses 1.00 and Sharp in motion. Every preset has Environment memory 60 s, Past view
+lifetime 45 s, Environment update 0.50, Replace threshold color 0.50 and distance 0.25 and Past view spacing 10° and
+1 m.
 
 - **Smoothing** calms the water before it reflects. Higher reflects objects more clearly but shows fewer
   ripples and less glitter.
@@ -239,10 +259,6 @@ Skip empty steps, Fill misses 1.00 and Sharp in motion.
 - **Fill misses** gives the rays the steps miss a second search over that depth pyramid. They take the first
   surface they pass behind. Far reflections show fewer gaps. Reflections the steps find stay the same. The value
   is the thickness in reflection pixels. It needs Skip empty steps.
-- **Environment fallback** fills water reflections that leave the screen. Map uses what the camera saw there
-  before. Map + past views also searches earlier views of the scene, which fills near shores and bridges. Fidelity
-  I and II use Map, Fidelity III Map + past views. Without it those parts show the game's sky reflection. It needs
-  Skip empty steps. Off is the game's.
 - **Resolution** is the size the reflections are traced at. Half is the game's. Three quarters and Full give
   sharper reflections and cost more GPU time. Full uses the game's own full-resolution path.
 - **Sharp in motion** keeps reflections from trailing during camera motion. While the camera moves each frame
@@ -251,6 +267,22 @@ Skip empty steps, Fill misses 1.00 and Sharp in motion.
   steps along reflected edges. It is not used at full resolution.
 - **Softening** blends each reflection pixel with its neighbors. It hides what is left of the blocky look at
   some sharpness. It is not used at full resolution.
+- **Environment fallback** fills water reflections that leave the screen. Map uses what the camera saw there
+  before. Map + past views also searches earlier views of the scene, which fills near shores and bridges. Fidelity
+  I and II use Map, Fidelity III Map + past views. Without it those parts show the game's sky reflection. It needs
+  Skip empty steps. Off is the game's. The settings below are grayed out while it is off.
+- **Environment memory** is how long the fallback remembers what is out of view, in seconds. Its confidence in
+  what it saw there halves over this time. Lower clears old content sooner.
+- **Past view lifetime** is how long a past view is used, in seconds. It fades out over the last two thirds.
+  Shorter forgets people and boats that moved sooner. Only with Map + past views.
+- **Environment update** is how much of what the screen shows now goes into the fallback each frame. Higher
+  clears old content faster. Lower is steadier on rippling water.
+- **Replace threshold, color** and **Replace threshold, distance** are how much a spot's color or distance must
+  change for the new view to replace the stored one at once instead of blending in. Lower clears moving things
+  faster. 0 turns that check off.
+- **Past view spacing, angle** and **Past view spacing, distance** are how far the camera turns or moves before a
+  new past view is kept. Lower keeps newer views. The 6 kept views then cover less of the surroundings. Only with
+  Map + past views.
 
 All settings are saved in `acvfidelity.ini` next to `ACValhalla.exe`. The file is created on the first start.
 
@@ -268,6 +300,7 @@ renders at a lower resolution and costs less.
   screen.
 - **Environment fallback** with past views at Fidelity III added about 2 to 5 ms in 0.9.0. 0.9.1 does about half
   that work. It costs more the more the camera has looked around.
+- **Directional sky light** added 0.25 ms at Fidelity III on captured 1920x1080 frames.
 
 ## Good to know
 

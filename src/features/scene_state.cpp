@@ -1,5 +1,5 @@
 // Root signatures and pipelines are created once at the start. Root arguments are set long before the draw that uses
-// them. So all of that is followed here all the time, and the scene hook only asks.
+// them. So all of that is followed here all the time. The scene hook only asks.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -169,7 +169,7 @@ void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
         s.roots[1].pipeline = 0;
         return;
     }
-    // D3D12 binds every pipeline with pipeline_stage::all, so which bind point it belongs to comes from how it was
+    // D3D12 binds every pipeline with pipeline_stage::all. So which bind point it belongs to comes from how it was
     // created.
     int point = -1;
     {

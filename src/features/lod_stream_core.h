@@ -3,13 +3,13 @@
 // The pass capacity P the game works with, from the record consumers' instance stream (lod_stream.cpp).
 // Pure logic, tested with fake bindings.
 //
-// The record consumers read each instance's record index from an R32_UINT per-instance stream, and E6CA starts a draw
-// up to P instances in. An instance past the stream's last entry reads outside it. So P is the smaller of ours (the
-// startup maximum the buffers were made for) and the entries of the smallest stream view seen (SizeInBytes / stride
-// as IASetVertexBuffers set it). Until a view was read, or when none can be, P is the game's own 131,072.
+// The record consumers read each instance's record index from an R32_UINT per-instance stream. E6CA starts a draw up to
+// P instances in. An instance past the stream's last entry reads outside it. So P is the smaller of ours (the startup
+// maximum the buffers were made for) and the entries of the smallest stream view seen (SizeInBytes / stride as
+// IASetVertexBuffers set it). Until a view was read, or when none can be, P is the game's own 131,072.
 //
-// P only goes down once set: a later, smaller view lowers it; a larger one never raises it (raising detail limits in
-// place crashed the game 3 of 3 times in the debug runs).
+// P only goes down once set. A later, smaller view lowers it. A larger one never raises it: raising detail limits in
+// place crashed the game 3 of 3 times.
 
 #include <algorithm>
 #include <cstdint>

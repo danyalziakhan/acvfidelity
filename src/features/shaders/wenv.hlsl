@@ -1,6 +1,6 @@
 // The water trace's environment fallback. Where a reflection ray misses, the game's water lighting shows its sky
-// probe, which does not match the scene. These passes keep a map of what the screen showed around the camera. At the
-// resolve, misses take the color of that map along the ray.
+// probe. The probe does not match the scene. These passes keep a map of what the screen showed around the camera. At
+// the resolve, misses take the color of that map along the ray.
 //
 // Run on the trace's command list right before the trace draw (scene_inject.cpp wenv_draw):
 //   CSEnvGather  per map texel (equirect over world directions, +z up), 2 x 2 taps per texel, kept where the scene
@@ -15,10 +15,11 @@
 //                a fixed point on the stored distance: X = A + w D, project, the depth there gives Xs, D = |Xs - A|.
 //                It is done when Xs lies within P1.w (radians) of w. With A = C this is the camera-centered tap.
 //                When the camera is more than P3.x meters from A, or nothing is held, the map starts again at A = C.
+//                On a still camera more than 0.25 m from A the map is re-centered at C (one re-projection).
 //   CSRayInfo    (wray.hlsl) per trace texel: the trace's own reflection ray as its first 40 instructions build it
 //                (normal smoothed toward up with the copy's Smoothing, reflected view), its distance from the camera
 //                and the intensity factor the trace multiplies its output with.
-// At the resolve, wenvfill.hlsl CSEnvFill reads them, and the state (the map's center) for its march.
+// At the resolve, wenvfill.hlsl CSEnvFill reads them and the state (the map's center) for its march.
 //
 // Rows buffer (StructuredBuffer<float4>): the trace's CB1 rows 0..76, then its CB2 rows 0..16 (at 77).
 
@@ -53,16 +54,17 @@ float asinh_(float x)
     return sign(x) * log(a + sqrt(a * a + 1.0));
 }
 
+// The warp's ends for this dispatch's constants, once a thread (the gather's taps read them 4 times or more).
+static float g_wa0 = 0.0, g_wa1 = 1.0;
+
 float warp_lat(float v, float s, float c)
 {
-    const float a0 = asinh_(s * (-1.57079633 - c)), a1 = asinh_(s * (1.57079633 - c));
-    return sinh((1.0 - v) * (a1 - a0) + a0) / s + c;
+    return sinh((1.0 - v) * (g_wa1 - g_wa0) + g_wa0) / s + c;
 }
 
 float warp_v(float lat, float s, float c)
 {
-    const float a0 = asinh_(s * (-1.57079633 - c)), a1 = asinh_(s * (1.57079633 - c));
-    return 1.0 - (asinh_(s * (lat - c)) - a0) / (a1 - a0);
+    return 1.0 - (asinh_(s * (lat - c)) - g_wa0) / (g_wa1 - g_wa0);
 }
 
 // The map uv of a direction (the inverse of env_dir).
@@ -127,32 +129,37 @@ uint anchored_tap(float3 d, float3 A, float D0, uint cw, uint ch, uint dw, uint 
 
 // P0.xy map size. P1.x coverage kept per frame off screen, P1.y angular tolerance for camera moves (radians, not
 // anchored only), P1.z blend of a new on-screen value with the old one, P1.w the anchored tap's tolerance (radians).
-// P2.y 1 when the before maps hold nothing yet, P2.z 1 anchored. P3.x the distance from the anchor that starts the
-// map again. P3.y / P3.z: a new on-screen value whose color (relative, L1) or distance (relative) differs from the
-// old one by more replaces it instead of blending (0: always blend).
+// P2.y 1 when the before maps hold nothing yet, P2.z 1 anchored, P2.w the re-center distance (mm, 0: still only).
+// P3.x the distance from the anchor that starts the map again. P3.y / P3.z: a new on-screen value whose color
+// (relative, L1) or distance (relative) differs from the old one by more replaces it instead of blending (0: that
+// rule is off).
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(8, 8, 1)]
 void CSEnvGather(uint3 id : SV_DispatchThreadID)
 {
+    g_wa0 = asinh_(P3.w * (-1.57079633 - asfloat(P0.z)));
+    g_wa1 = asinh_(P3.w * (1.57079633 - asfloat(P0.z)));
     const float3 C = CB1(2).xyz;
     const bool anchored = P2.z != 0;
     const float4 st = StateBefore.Load(int3(0, 0, 0));
     bool fresh = P2.y != 0;
     float3 A = C;
-    bool recentre = false;
+    bool recenter = false;
     float state_w = 1.0;
     if (anchored)
     {
         const bool keep_anchor = !fresh && st.w > 0.0 && length(C - st.xyz) <= P3.x;
-        // Still: the camera kept its distance to the anchor (mm) since the last gather; counted up to 255.
+        // Still: the camera kept its distance to the anchor (mm) since the last gather. Counted up to 255.
         const float v = max(st.w - 1.0, 0.0);
         const float q_old = floor(v / 256.0), n_old = v - q_old * 256.0;
         const float q_now = keep_anchor ? round(length(C - st.xyz) * 1000.0) : 0.0;
         const float n_now = keep_anchor && abs(q_now - q_old) <= 1.0 ? min(n_old + 1.0, 255.0) : 0.0;
-        recentre = keep_anchor && n_now >= 30.0 && q_now > 250.0;
-        A = keep_anchor && !recentre ? st.xyz : C;
+        // On a still camera. With P2.w > 0 (mm, a hidden key) also past that distance. Every re-projection drops
+        // texels whose surface is not found again (a 1.5 m move lost 11-18% of the fills).
+        recenter = keep_anchor && ((n_now >= 30.0 && q_now > 250.0) || (P2.w > 0u && q_now > float(P2.w)));
+        A = keep_anchor && !recenter ? st.xyz : C;
         fresh = !keep_anchor;
-        state_w = 1.0 + (recentre ? 0.0 : q_now * 256.0 + n_now);
+        state_w = 1.0 + (recenter ? 0.0 : q_now * 256.0 + n_now);
     }
     if (all(id.xy == 0))
         StateNow[uint2(0, 0)] = float4(A, state_w);
@@ -167,7 +174,7 @@ void CSEnvGather(uint3 id : SV_DispatchThreadID)
     bool seen = false;
     float4 old = fresh ? 0.0 : EnvBefore.Load(int3(id.xy, 0));
     float2 old_ds = fresh ? 0.0 : DistBefore.Load(int3(id.xy, 0));
-    if (recentre)
+    if (recenter)
     {
         // The old map (centered at the old anchor) re-projected to this texel's direction from the camera.
         const float3 A0 = st.xyz, w = env_dir(float2(id.xy) + 0.5, float2(P0.xy)), delta = C - A0;
@@ -246,12 +253,13 @@ void CSEnvGather(uint3 id : SV_DispatchThreadID)
             float d = dsum / kept, sc = anchored ? 1.0 : scale;
             if (old.w > 1e-3)
             {
-                // A strong change of color or distance (a moving object, P3.y / P3.z > 0) replaces the old value.
+                // A strong change of color or distance (a moving object) replaces the old value. Each rule is off at 0.
                 const float3 o = old.rgb / old.w;
                 const float od = old_d / old.w;
-                const bool changed = P3.y > 0.0 && (dot(abs(rgb - o), 1.0) > P3.y * max(max(dot(abs(o), 1.0),
-                                                                                             dot(abs(rgb), 1.0)), 1e-4) ||
-                                                    abs(d - od) > P3.z * max(max(d, od), 1e-3));
+                const bool changed =
+                    (P3.y > 0.0 &&
+                     dot(abs(rgb - o), 1.0) > P3.y * max(max(dot(abs(o), 1.0), dot(abs(rgb), 1.0)), 1e-4)) ||
+                    (P3.z > 0.0 && abs(d - od) > P3.z * max(max(d, od), 1e-3));
                 if (!changed)
                 {
                     rgb = lerp(o, rgb, P1.z);
@@ -267,7 +275,7 @@ void CSEnvGather(uint3 id : SV_DispatchThreadID)
     else if (old.w > 1e-3)
     {
         // Off screen: the old value ages. Without an anchor it also fades faster for near surfaces when the camera
-        // moved. The anchored map keeps its center, so a move does not misplace it. Anchored, only the freshness
+        // moved. The anchored map keeps its center. So a move does not misplace it. Anchored, only the freshness
         // ages: a faded near surface still stops the march (a decayed coverage below the least let rays pass it).
         float k = P1.x;
         if (!anchored)
@@ -278,7 +286,7 @@ void CSEnvGather(uint3 id : SV_DispatchThreadID)
         }
         if (anchored)
         {
-            // Anchored: the surface stays (presence). Only its freshness ages, which weights the fill.
+            // Anchored: the surface stays (presence). Only its freshness ages. The freshness weights the fill.
             env = old;
             dist = float2(old_ds.x, old_ds.y * k);
         }

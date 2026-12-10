@@ -52,7 +52,7 @@ struct targets
     resource_view dsv; // 0 when no depth-stencil is bound
 };
 
-// At add-on load, before the scene hook's events, so nothing the game creates early is missed.
+// At add-on load, before the scene hook's events. Nothing the game creates early is missed.
 void register_events();
 void unregister_events();
 // The game's root arguments and render targets on a command list as followed so far (the add-on's own native calls

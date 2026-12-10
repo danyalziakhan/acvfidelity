@@ -1,12 +1,10 @@
-// The game creates its 528 scene lighting pipelines at start. About 26 draw
-// in a frame. A worker thread makes a copy only for a variant the game draws.
-// It does so the first time the game binds it after a change. Until the copy exists
-// the game's own pipeline or the last copy stays bound. A copy is bound
-// right after the game binds the exact pipeline it was made from.
+// The game creates its 528 scene lighting pipelines at start. About 26 draw in a frame. A worker thread makes a copy
+// only for a variant the game draws. It does so the first time the game binds it after a change. Until the copy exists
+// the game's own pipeline or the last copy stays bound. A copy is bound right after the game binds the exact pipeline
+// it was made from.
 //
-// Replaced copies wait RETIRE_FRAMES frames before they are destroyed.
-// Recorded command lists may still use them. All copies of a pipeline go when
-// the game destroys it. All copies of a device go with the device.
+// Replaced copies wait RETIRE_FRAMES frames before they are destroyed. Recorded command lists may still use them. All
+// copies of a pipeline go when the game destroys it. All copies of a device go with the device.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -38,6 +36,31 @@
 
 using namespace reshade::api;
 
+const param_def LIGHT_DEFS[LIGHT_PARAMS] = {
+    {"BounceLightDay", "Bounce light (day)", "Strength of the bounce light in shade by day. The game uses 1.\n"
+     "It fades to the night value at dusk like the sky light.",
+     1, 0.5f, 3, "%.2f", false, false, false},
+    {"BounceLightNight", "Bounce light (night)", "Strength of the bounce light in shade at night. The game uses 1.",
+     1, 0.5f, 3, "%.2f", false, false, false},
+    {"SkyLightDay", "Sky light (day)", "Strength of the sky's light in shade by day. The game uses 1.\n"
+     "It fades to the night value at dusk.",
+     1, 0.5f, 2, "%.2f", false, false, false},
+    {"SkyLightNight", "Sky light (night)", "Strength of the sky's light in shade at night. The game uses 1.",
+     1, 0.5f, 2, "%.2f", false, false, false},
+    {"DirectionalSkyLight", "Directional sky light",
+     "Sky and bounce light come from where the surroundings are open rather than evenly.\n"
+     "Needs indirect lighting. The game uses 0.",
+     0, 0, 1, "%.2f", false, false, false},
+};
+
+// Bounce and sky light by day and at night, directional sky light.
+const float LIGHT_PRESET_VALUES[PRESETS][LIGHT_PARAMS] = {
+    {1, 1, 1, 1, 0},
+    {1.08f, 0.77f, 1.12f, 0.80f, 0.5f},
+    {1.12f, 0.70f, 1.20f, 0.75f, 0.5f},
+    {1.15f, 0.65f, 1.24f, 0.70f, 0.5f},
+};
+
 namespace
 {
 const uint64_t RETIRE_FRAMES = 16;
@@ -63,8 +86,8 @@ struct variant
     std::atomic<uint32_t> built{0};  // the generation of values the active pipeline is for
     std::atomic<bool> queued{false};
     std::atomic<bool> failed{false}; // the game's own for good
-    // A second copy that also reads our reflection and indirect light textures. Only the scene hook binds it, right
-    // before a draw whose space-2 table it has replaced with its own.
+    // A second copy that also reads our reflection and indirect light textures. Only the scene hook binds it. It does
+    // so right before a draw whose space-2 table it has replaced with its own.
     std::atomic<uint64_t> ssr_active{0};
     std::atomic<bool> ssr_failed{false};
     bool ssr_only = false; // the AO edits can't go in: only the copy with our reflection
@@ -99,7 +122,9 @@ std::atomic<uint64_t> g_frame{0};
 uint32_t g_ssr2 = 0; // under g_lock: the space-2 register of the SSR texture, 0 off
 bool g_ssr2_gloss = false; // under g_lock: the SSR copies also export their final gloss
 uint32_t g_ssil = 0; // under g_lock: the space-2 register of the indirect light texture, 0 off
+float g_ssil_day = 1.0f, g_ssil_night = 1.0f; // under g_lock: light_values::ssil_day, ssil_night
 bool g_spec_occ = false; // under g_lock: light_values::spec_occ
+bool g_dir_occ = false;  // under g_lock: light_values::dir_occ
 uint32_t g_sss = 0; // under g_lock: the space-2 register of the sun occlusion texture, 0 off
 
 // The worker. It holds a reference on the add-on while it runs and ends after two idle seconds.
@@ -111,35 +136,37 @@ std::deque<std::shared_ptr<variant>> g_queue;
 const int MAX_WORKERS = 4;
 int g_workers = 0;
 bool g_stop = false;
-// Held while a copy is made, so a device can't go away in the middle of it.
-// Builds hold it shared, so several run at once. Device teardown takes it alone and so waits for them.
+// Held while a copy is made. A device can't go away in the middle of it.
+// Builds hold it shared. Several run at once. Device teardown takes it alone and so waits for them.
 std::shared_mutex g_work_lock;
 thread_local bool t_creating = false;
 
 // Logging, under g_lock.
 std::set<std::pair<uint64_t, std::string>> g_logged;
 std::map<std::string, int> g_failures, g_partial;
-int g_patched = 0, g_copies = 0;
+int g_patched = 0, g_copies = 0, g_no_sun = 0; // g_no_sun: variants with no sun light, nothing to patch
 std::unordered_set<uint64_t> g_refused;
 bool g_summary_done = false;
 std::chrono::steady_clock::time_point g_first_seen;
 
-light_values from_ao(const float *v)
+light_values from_params(const float *ao, const float *v)
 {
     light_values l;
-    l.blend = v[AO_BLEND];
-    l.sun = v[AO_SUN];
-    l.sun_power = v[AO_SUN_POWER];
-    l.bounce = v[AO_BOUNCE];
-    l.sky = v[AO_SKY];
-    l.sky_night = v[AO_SKY_NIGHT];
-    l.contact = v[AO_CONTACT];
+    l.blend = ao[AO_BLEND];
+    l.sun = ao[AO_SUN];
+    l.sun_power = ao[AO_SUN_POWER];
+    l.contact = ao[AO_CONTACT];
+    l.bounce = v[LIGHT_BOUNCE_DAY];
+    l.bounce_night = v[LIGHT_BOUNCE_NIGHT];
+    l.sky = v[LIGHT_SKY_DAY];
+    l.sky_night = v[LIGHT_SKY_NIGHT];
     return l;
 }
 
 bool same(const light_values &a, const light_values &b)
 {
     return a.blend == b.blend && a.sun == b.sun && a.sun_power == b.sun_power && a.bounce == b.bounce &&
+           a.bounce_night == b.bounce_night &&
            a.sky == b.sky && a.sky_night == b.sky_night && a.contact == b.contact;
 }
 
@@ -204,13 +231,16 @@ void build_ssr(const std::shared_ptr<variant> &v, light_values values, uint32_t 
         std::lock_guard lock(g_lock);
         values.ssr2_gloss = g_ssr2_gloss;
         values.spec_occ = g_spec_occ;
+        values.dir_occ = g_dir_occ && ssil != 0;
+        values.ssil_day = g_ssil_day;
+        values.ssil_night = g_ssil_night;
     }
     const shader_desc *ps = pixel_of(*v);
     std::vector<uint8_t> code;
     if (!light_patch(static_cast<const uint8_t *>(ps->code), ps->code_size, values, code))
     {
         v->ssr_failed = true;
-        // Only the sun shadow is on and the variant has no sun light. Nothing to shadow, so it is not logged.
+        // Only the sun shadow is on and the variant has no sun light. Nothing to shadow. So it is not logged.
         if (reg == 0 && ssil == 0 && v->sss_missing != nullptr && std::string(v->sss_missing) == LIGHT_SSS_NO_SUN)
             return;
         const light_support s = light_check(static_cast<const uint8_t *>(ps->code), ps->code_size);
@@ -222,6 +252,18 @@ void build_ssr(const std::shared_ptr<variant> &v, light_values values, uint32_t 
                                  (why != nullptr ? why : "patch failed") + ")";
         report(v->hash, ps->code_size, what.c_str(), "", false);
         return;
+    }
+    // A variant that can't take the directional sky light keeps its normal: logged once.
+    if (values.dir_occ)
+    {
+        const light_support s = light_check_with(static_cast<const uint8_t *>(ps->code), ps->code_size, values);
+        if (!s.dir_occ_in && s.ssil_in)
+        {
+            std::lock_guard lock(g_lock);
+            const std::string what = std::string("directional sky light (") +
+                                     (s.dir_occ_missing != nullptr ? s.dir_occ_missing : "not found") + ")";
+            report(v->hash, ps->code_size, what.c_str(), "", false);
+        }
     }
     std::vector<pipeline_subobject> subs = v->desc.subs;
     shader_desc patched = *ps;
@@ -315,7 +357,7 @@ void build(const std::shared_ptr<variant> &v)
         return;
     }
     v->made.push_back(copy.handle);
-    // In one step, so a bind on another thread gets either the old pipeline or the new one.
+    // In one step. A bind on another thread gets either the old pipeline or the new one.
     const uint64_t old = v->active.exchange(copy.handle);
     v->built = gen;
     if (old != 0)
@@ -431,7 +473,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
         if (s.sun_path == 0 && s.sun_light)
             lacks("sunlight occlusion", s.sun_missing);
         else if (s.sun_path == 0)
-            ++g_partial["no sun light (nothing to patch)"];
+            ++g_no_sun;
         if (!s.bounce)
             lacks("bounce light", "bounce site not found");
         v->ssr2_missing = s.ssr2_missing;
@@ -527,7 +569,7 @@ void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
     if (v.built.load(std::memory_order_acquire) != g_gen.load(std::memory_order_acquire) && !v.queued.exchange(true))
         request(it->second);
     // Set on the D3D12 list directly. ReShade's bind_pipeline also sets the primitive topology from the
-    // pipeline's description. The game draws its lighting tiles as strips, so each quad would lose a triangle.
+    // pipeline's description. The game draws its lighting tiles as strips. So each quad would lose a triangle.
     if (const uint64_t active = v.active.load(std::memory_order_acquire); active != 0)
         if (auto *native = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native()); native != nullptr)
             native->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(active));
@@ -547,6 +589,8 @@ void log_summary()
         text += ")";
     for (const auto &f : g_partial)
         text += ", without " + f.first + " " + std::to_string(f.second);
+    if (g_no_sun > 0)
+        text += ", " + std::to_string(g_no_sun) + " with no sun light (nothing to patch)";
     dd_log(reshade::log::level::info, text.c_str());
 }
 
@@ -603,9 +647,14 @@ void light_unregister()
     g_queue_wake.notify_all();
 }
 
-void light_set(const float values[AO_PARAMS])
+void light_set(const float ao[AO_PARAMS], const float values[LIGHT_PARAMS])
 {
-    const light_values v = from_ao(values);
+    float a[AO_PARAMS], clamped[LIGHT_PARAMS];
+    for (int i = 0; i < AO_PARAMS; ++i)
+        a[i] = std::clamp(ao[i], AO_DEFS[i].min, AO_DEFS[i].max);
+    for (int i = 0; i < LIGHT_PARAMS; ++i)
+        clamped[i] = std::clamp(values[i], LIGHT_DEFS[i].min, LIGHT_DEFS[i].max);
+    const light_values v = from_params(a, clamped);
     std::lock_guard lock(g_lock);
     if (g_values_set && same(v, g_values))
         return;
@@ -677,6 +726,17 @@ void light_set_ssil(uint32_t reg)
     }
 }
 
+void light_set_ssil_scale(float day, float night)
+{
+    std::lock_guard lock(g_lock);
+    if (g_ssil_day == day && g_ssil_night == night)
+        return;
+    g_ssil_day = day;
+    g_ssil_night = night;
+    if (g_ssil != 0)
+        ++g_gen; // only the copies with our indirect light carry it
+}
+
 void light_set_spec_occ(bool on)
 {
     std::lock_guard lock(g_lock);
@@ -685,6 +745,16 @@ void light_set_spec_occ(bool on)
     g_spec_occ = on;
     if (g_ssr2 != 0)
         ++g_gen; // only the copies with our reflection carry it
+}
+
+void light_set_dir_occ(bool on)
+{
+    std::lock_guard lock(g_lock);
+    if (g_dir_occ == on)
+        return;
+    g_dir_occ = on;
+    if (g_ssil != 0)
+        ++g_gen; // only the copies with our indirect light carry it
 }
 
 bool light_ssr_pipelines(uint64_t pipe, uint64_t *ssr, uint64_t *fallback, uint64_t *hash, const char **missing)

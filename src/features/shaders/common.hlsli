@@ -166,8 +166,8 @@ float2 random2(uint2 pixel, uint frame)
 }
 
 // The handover band between a water reflection and its environment fallback: texels whose trace alpha a = o0.w / I
-// lies between 0 and 1. The map behind the fallback is coarser than the trace, so a sharp reflection meets a soft
-// fallback there. band_ssr blends the trace's color toward its 3 x 3 average (2 texels apart) by 1 - a, so it
+// lies between 0 and 1. The map behind the fallback is coarser than the trace. So a sharp reflection meets a soft
+// fallback there. band_ssr blends the trace's color toward its 3 x 3 average (2 texels apart) by 1 - a. So it
 // softens as it fades. The alpha stays. `avg` returns that average's color (not premultiplied), 0 outside the band.
 float4 band_ssr(Texture2D<float4> trace, int2 p, int2 size, float4 c, float I, out float3 avg)
 {
@@ -190,7 +190,7 @@ float4 band_ssr(Texture2D<float4> trace, int2 p, int2 size, float4 c, float I, o
     return out_c;
 }
 
-// The fallback's gain in the band: its color brought toward the reflection's local brightness, so the two meet at
+// The fallback's gain in the band: its color brought toward the reflection's local brightness. So the two meet at
 // the same level. Full where the reflection is strong (a near 1), none where it is gone. Clamped to 0.5 .. 2.
 float band_gain(float3 avg, float3 fill, float a)
 {

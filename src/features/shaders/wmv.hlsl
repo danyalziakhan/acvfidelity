@@ -1,32 +1,33 @@
 // Multi-view SSR for the water's missed rays (research-data/water_seam_rootfix.md "multi-view SSR").
-// A single-center map stores one surface per direction seen from one point: near shores and the near side of a bridge,
-// which a reflection sees from the water's mirror point, are lost. These passes keep a ring of past views (the trace's
-// lit color in the map's units and the distance from that view's camera to each pixel's surface, half resolution) and
-// march a missed ray in world space through the stored views, testing it against each view's depth as the screen-space
-// trace does. Fallbacks: the v3 map (already in the fill's result), then the game's probe.
+// A single-center map stores one surface per direction seen from one point. So near shores and the near side of a
+// bridge are lost. A reflection sees them from the water's mirror point. These passes keep a ring of past views (the
+// trace's lit color in the map's units and the distance from that view's camera to each pixel's surface, half
+// resolution). They march a missed ray in world space through the stored views and test it against each view's depth
+// as the screen-space trace does. Fallbacks: the v3 map (already in the fill's result), then the game's probe.
 //
-// Binding: the scene hook's dispatch binds 7 SRVs (t0..t6) and always its camera block at t7; every pass here uses
+// Binding: the scene hook's dispatch binds 7 SRVs (t0..t6) and always its camera block at t7. Every pass here uses
 // t0..t6 only. Meta is an R32_FLOAT texture (4 floats an entry along x: typed UAV loads of R32_FLOAT need no optional
-// capability); at the end of the trace's passes the add-on copies it into the rows buffer at element 128 (row k of the
-// texture at element 128 + 16 k), where the fill reads it.
+// capability). At the end of the trace's passes the add-on copies it into the rows buffer at element 128 (row k of the
+// texture at element 128 + 16 k). The fill reads it there.
 //
 //   CSMVDecide   one thread at the trace draw. Clears the ring on request (P2.y), on a camera cut (the camera moved
-//                more than P3.z metres since the previous frame, when that frame had a trace: a teleport, a load or a
-//                cut) or when the camera is more
-//                than P3.x metres from the newest view. Views older than P3.y seconds or whose color scale CB1[62].x
-//                differs from this frame's by more than the ratio P1.w count as empty. Adds this view when its center
-//                direction differs from every live one by more than P1.x radians or its camera by more than P1.y
-//                metres: to an empty slot, else the oldest. Always writes slot N (this frame, for the ghost rule).
+//                more than P3.z meters since the previous frame, when that frame had a trace: a teleport, a load or a
+//                cut) or when the camera is more than P3.x meters from the newest view. Views older than P3.y seconds
+//                or whose color scale CB1[62].x differs from this frame's by more than the ratio P1.w count as empty.
+//                Adds this view when its center direction differs from every live one by more than P1.x radians or its
+//                camera by more than P1.y meters: to an empty slot, else the oldest. Always writes slot N (this frame,
+//                for the ghost rule).
 //   CSMVCapture  half resolution at the trace draw: per half-res texel its center-ish full-res texel (2i + 1) when it
 //                holds geometry (T3.a > 0.5, T4 >= 0): color T3 x CB1[62].x, distance from the camera (0: sky or
 //                water). Into slot N every frame, and into the slot CSMVDecide chose.
-//   CSMVFill     trace size at the resolve, after the map's fill (its result is an input; the output is another
+//   CSMVFill     trace size at the resolve, after the map's fill (its result is an input and the output is another
 //                texture: no read-write of one texture). Texels the map already fills fully are copied. For every other
 //                traced texel below full alpha the ray P + R s is marched (P2.w steps: a quarter linear to 2 m, the
 //                rest log to 3 km) through at most P3.z live views (those whose center direction is closest to R). In a
 //                view a sample behind the stored surface is a hit when the ray crossed it since the last sample or lies
-//                within the thickness P1.z + P1.w x distance (a thin object between two samples); else the ray passed
-//                behind it. A hit is refined (6 bisections). The nearest step with a weighted hit wins; its confidence is
+//                within the thickness P1.z + P1.w x distance (a thin object between two samples). Otherwise the ray
+//                passed behind it. A hit is refined (6 bisections). The nearest step with a weighted hit wins. Its
+//                confidence is
 //                  age      1 until P3.x seconds, falling to 0 at P3.x + P3.y
 //                  angle    the stored view saw the point from a direction close to the reflection's (1 within ~37 deg,
 //                           0 beyond 60 deg)
@@ -39,8 +40,8 @@
 //
 // Atlas (color R11G11B10_FLOAT, distance R16_FLOAT): slot k at x offset k x the half width, slots 0..N-1 the ring,
 // slot N this frame. Meta entries (float4) per slot k (row k, 0..N): 0..3 the view-projection rows (world to clip),
-// 4 (camera, 1 valid), 5 (center direction, color scale), 6 (time of capture in seconds, frame mod 2^20, 0, 0). Row N + 1
-// entry 0: x the ring slot written this frame (-1 none).
+// 4 (camera, 1 valid), 5 (center direction, color scale), 6 (time of capture in seconds, frame mod 2^20, 0, 0).
+// Row N + 1 entry 0: x the ring slot written this frame (-1 none).
 
 #include "common.hlsli"
 
@@ -48,6 +49,9 @@
 #define CB2(i) Rows[77 + (i)]
 #define MV_META 128 // the rows buffer element of meta row 0, entry 0 (row stride 16)
 #define MV_MAX_N 6  // the most ring slots (scene_inject.cpp MV_N <= MV_MAX_N, static_assert there)
+#ifndef MV_PICK
+#define MV_PICK 1   // the most views CSMVFill tests a texel (scene_inject.cpp MV_VIEWS): per-view state in registers
+#endif
 #define MV_FRAME_MASK 0xFFFFFu // the frame number kept mod 2^20: exact in a float
 #define MV_ATLAS_MAX 16384 // the atlas' widest row (D3D12's texture limit): slots wrap to more rows past it
 
@@ -59,7 +63,7 @@ uint2 mv_slot(uint k, uint w, uint h)
 }
 
 // The distance atlas also holds, below the slots (from row mv_tiles_y), each slot's MV_TILE tile minimum of the stored
-// distances (empty texels not counted; a tile without any: 65504), rounded down: a point nearer to the view's camera
+// distances (empty texels not counted, a tile without any: 65504), rounded down: a point nearer to the view's camera
 // than its tile's minimum lies in front of every texel there (CSMVFill skips such stretches of the march).
 #define MV_TILE 16 // the capture's group size too (scene_inject.cpp MV_TILE)
 #define MV_SPAN 8 // samples a tile test covers (CSMVFill, P2.x & 64)
@@ -76,9 +80,9 @@ uint2 mv_tile_at(uint k, uint2 tile, uint n, uint w, uint h)
     return tile + uint2(k % cols * tw, mv_tiles_y(n, w, h) + k / cols * th);
 }
 
-// The coarse level: the minimum of MV_COARSE x MV_COARSE tiles (MV_TILE x MV_COARSE texels a side; a coarse tile
-// without any stored surface, all sky or water: 65504), in the tile rows to the right of the fine tiles (the atlas is
-// w wide a slot; the fine tiles take w / MV_TILE of it, the coarse w / (MV_TILE MV_COARSE)).
+// The coarse level: the minimum of MV_COARSE x MV_COARSE tiles (MV_TILE x MV_COARSE texels a side). A coarse tile
+// without any stored surface (all sky or water) holds 65504. It sits in the tile rows to the right of the fine tiles.
+// The atlas is w wide a slot. The fine tiles take w / MV_TILE of it and the coarse w / (MV_TILE MV_COARSE).
 #define MV_COARSE 4
 uint2 mv_coarse_at(uint k, uint2 tile, uint n, uint w, uint h)
 {
@@ -135,7 +139,7 @@ void write_slot(uint k, float3 C, float3 dir, float now)
     meta_set(6, k, float4(now, float(P2.x & MV_FRAME_MASK), 0.0, 0.0));
 }
 
-// P0.x the ring size N. P1.x angle (radians), P1.y metres, P1.z this frame's time (s), P1.w the largest color scale
+// P0.x the ring size N. P1.x angle (radians), P1.y meters, P1.z this frame's time (s), P1.w the largest color scale
 // ratio a view keeps. P2.x frame number, P2.y 1 = clear the ring. P3.x the distance from the newest view that clears
 // the ring (m), P3.y the age at which a view is dropped (s), P3.z the camera move since the last frame that counts as a
 // cut when that frame had a trace too (m).
@@ -160,9 +164,9 @@ void CSMVDecide(uint3 id : SV_DispatchThreadID)
             newest_cam = cam.xyz;
         }
     }
-    // A cut: the camera moved more than P3.z since the LAST FRAME. Decide runs only on frames with a water trace, so
-    // slot N may be several frames old (water off screen for a moment while riding): only a jump between consecutive
-    // frames counts; longer gaps fall to the newest-view distance (P3.x).
+    // A cut: the camera moved more than P3.z since the LAST FRAME. Decide runs only on frames with a water trace. So
+    // slot N may be several frames old (water off screen for a moment while riding). Only a jump between consecutive
+    // frames counts. Longer gaps fall to the newest-view distance (P3.x).
     const float4 last = meta_get(4, N);
     const bool consecutive = uint(meta_get(6, N).y) == ((P2.x - 1u) & MV_FRAME_MASK);
     const bool cut = last.w > 0.0 && consecutive && length(C - last.xyz) > P3.z;
@@ -201,7 +205,7 @@ void CSMVDecide(uint3 id : SV_DispatchThreadID)
     meta_set(0, N + 1, float4(float(slot), 0.0, 0.0, 0.0));
 }
 
-// P0.x the ring size N, P0.yz the view size, P0.w its divisor f of the trace size (2 half, 1 full; 0 counts as 2).
+// P0.x the ring size N, P0.yz the view size, P0.w its divisor f of the trace size (2 half, 1 full, 0 counts as 2).
 // Groups of MV_TILE x MV_TILE: one tile minimum each.
 groupshared uint g_tile_min, g_coarse_min;
 
@@ -211,7 +215,7 @@ float capture_dist(uint2 xy, uint f, out float3 color)
     uint cw, ch, dw, dh;
     SceneColor.GetDimensions(cw, ch);
     TraceDepth.GetDimensions(dw, dh);
-    // One full-res texel a half-res texel (2i + 1): unbiased in coverage. The nearest of the 2 x 2 dilated thin
+    // One full-res texel a half-res texel (2i + 1): unbiased in coverage. The nearest of the 2 x 2 would dilate thin
     // objects and foliage and let rays that pass beside them hit (WARP proof d: 19% against 8% of behind-misses).
     // The fill looks a point up at the texel whose sample is nearest (mv_texel).
     const uint2 p = min(xy * f + (f - 1), uint2(dw, dh) - 1);
@@ -371,6 +375,30 @@ uint2 mv_texel(uint k, float2 uv, uint hw, uint hh, uint f)
     return mv_texel_in(uv, hw, hh, f) + mv_slot(k, hw, hh);
 }
 
+// A view's view-projection rows and camera (meta entries 0..4), loaded once a texel.
+struct mv_rows
+{
+    float4 r0, r1, r2, r3, cam;
+};
+
+mv_rows mv_rows_of(uint k)
+{
+    mv_rows m;
+    m.r0 = meta(0, k);
+    m.r1 = meta(1, k);
+    m.r2 = meta(2, k);
+    m.r3 = meta(3, k);
+    m.cam = meta(4, k);
+    return m;
+}
+
+float2 mv_uv_r(mv_rows m, float3 X)
+{
+    const float4 x4 = float4(X, 1.0);
+    const float4 clip = float4(dot(x4, m.r0), dot(x4, m.r1), dot(x4, m.r2), dot(x4, m.r3));
+    return float2(clip.x / max(clip.w, 1e-6) * 0.5 + 0.5, 0.5 - clip.y / max(clip.w, 1e-6) * 0.5);
+}
+
 // View k's uv of the world point X (inside its frustum).
 float2 mv_uv(uint k, float3 X)
 {
@@ -402,9 +430,19 @@ void mv_interval(uint k, float3 P, float3 R, out float lo, out float hi)
     }
 }
 
-float mv_step(uint i, uint steps, uint nl)
+float mv_step_calc(uint i, uint steps, uint nl)
 {
     return i < nl ? 2.0 * float(i + 1) / float(nl) : 2.0 * pow(3000.0 / 2.0, float(i - nl + 1) / float(steps - nl));
+}
+
+// The march's distances, computed once a group (MV_STEP_TABLE = the group size): the same function. So the same bits.
+#define MV_STEP_TABLE 64
+groupshared float g_step[MV_STEP_TABLE];
+static bool g_step_table = false;
+
+float mv_step(uint i, uint steps, uint nl)
+{
+    return g_step_table ? g_step[i] : mv_step_calc(i, steps, nl);
 }
 
 // The first sample index from i on whose s is above t (steps when none).
@@ -421,6 +459,27 @@ uint mv_first_after(float t, uint i, uint steps, uint nl)
     const bool off = (j > int(i) && mv_step(uint(j - 1), steps, nl) > t) ||
                      (j < int(steps) && mv_step(uint(j), steps, nl) <= t);
     return off ? i : uint(j);
+}
+
+// mv_probe with view k's rows m in registers.
+uint mv_probe_r(uint k, mv_rows m, float3 X, uint hw, uint hh, uint f, out float r, out float d, out uint2 at,
+                out float2 uv)
+{
+    r = 0.0;
+    d = 0.0;
+    at = 0;
+    uint result = 0;
+    const float4 x4 = float4(X, 1.0);
+    const float4 clip = float4(dot(x4, m.r0), dot(x4, m.r1), dot(x4, m.r2), dot(x4, m.r3));
+    uv = float2(clip.x / max(clip.w, 1e-6) * 0.5 + 0.5, 0.5 - clip.y / max(clip.w, 1e-6) * 0.5);
+    if (m.cam.w > 0.0 && clip.w > 1e-6 && all(uv >= 0.0) && all(uv < 1.0))
+    {
+        at = mv_texel(k, uv, hw, hh, f);
+        d = AtlasDist.Load(int3(at, 0));
+        r = length(X - m.cam.xyz);
+        result = d > 0.0 ? 1u : 2u;
+    }
+    return result;
 }
 
 // Stored view k (0..N) at the world point X: 0 outside it, 2 inside with nothing stored there (sky or water: the
@@ -447,13 +506,13 @@ uint mv_probe(uint k, float3 X, uint hw, uint hh, uint f, out float r, out float
 }
 
 // P0.xy trace size, P0.z the ring size N, P0.w the half width. P1.x the half height, P1.y this frame's time (s),
-// P1.z thickness (m), P1.w thickness per metre. P2.x & 1 the stored color in this frame's scale, & 2 write the class,
+// P1.z thickness (m), P1.w thickness per meter. P2.x & 1 the stored color in this frame's scale, & 2 write the class,
 // & 4 write the test output MVDebug (& 8 instead the work: probes, bisection probes, ghost checks, steps), & 16 stop
 // once the ray left every picked view, & 32 the frustum intervals (samples outside every view cost no reads), & 64
-// (with 32) the tile minimums (stretches in front of a view's stored surfaces cost no reads);
-// P2.y count; P2.z the views' divisor of the trace size (1 full, else half); P2.w march steps. P3.x full-weight age (s), P3.y the fade after it
-// (s), P3.z the most views tested a texel (1..MV_MAX_N), P3.w texels whose map confidence is at least this are copied
-// (0: 0.999).
+// (with 32) the tile minimums (stretches in front of a view's stored surfaces cost no reads). P2.y count, P2.z the
+// views' divisor of the trace size (1 full, else half), P2.w march steps. P3.x full-weight age (s), P3.y the fade after
+// it (s), P3.z the most views tested a texel (1..MV_MAX_N), P3.w texels whose map confidence is at least this are
+// copied (0: 0.999).
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(8, 8, 1)]
 void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
@@ -461,7 +520,11 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     const bool count = P2.y != 0;
     if (count && gi < 4)
         g_mv_counts[gi] = 0;
-    if (count)
+    const uint steps_all = max(P2.w, 4u);
+    g_step_table = steps_all <= MV_STEP_TABLE;
+    if (g_step_table)
+        g_step[gi] = mv_step_calc(min(gi, steps_all - 1), steps_all, steps_all / 4);
+    if (count || g_step_table)
         GroupMemoryBarrierWithGroupSync();
     bool from_view = false;
     if (all(id.xy < P0.xy))
@@ -478,7 +541,8 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         float4 dbg = 0.0;
         const float skip = P3.w > 0.0 ? P3.w : 0.999;
         uint4 work = 0; // P2.x & 8 (tests): probes at the steps, bisection probes, ghost checks, steps
-        float4 bad = 0.0; // P2.x & 128 (tests): the first skipped sample mv_probe finds not in front (s, r, d, tile min)
+        // P2.x & 128 (tests): the first skipped sample mv_probe finds not in front (s, r, d, tile min)
+        float4 bad = 0.0;
         if (ray.w > 0.0 && I > 0.0 && c.w < I && map_conf < skip)
         {
             // The water point P = C + V x the stored distance, as the map's fill finds it.
@@ -497,14 +561,14 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             // or (P2.x & 1024) those that see the longest part of the ray up to 3 km, measured in the march's log
             // spacing (views that never see it are not picked: they could not add anything).
             const bool by_interval = (P2.x & 1024u) != 0;
-            uint pick[MV_MAX_N];
-            float score[MV_MAX_N];
-            [unroll] for (uint z0 = 0; z0 < MV_MAX_N; ++z0)
+            uint pick[MV_PICK];
+            float score[MV_PICK];
+            [unroll] for (uint z0 = 0; z0 < MV_PICK; ++z0)
             {
                 pick[z0] = 0u;
                 score[z0] = -2.0;
             }
-            const uint maxv = clamp(uint(P3.z), 1u, MV_MAX_N);
+            const uint maxv = clamp(uint(P3.z), 1u, MV_PICK);
             [loop] for (uint q = 0; q < min(N, MV_MAX_N); ++q)
             {
                 const float age = P1.y - meta(6, q).x;
@@ -521,7 +585,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     sc = log2((ihi + 2.0) / (ilo + 2.0));
                 }
                 uint id_ = q;
-                [unroll] for (uint z = 0; z < MV_MAX_N; ++z)
+                [unroll] for (uint z = 0; z < MV_PICK; ++z)
                     if (sc > score[z])
                     {
                         const float ts = score[z];
@@ -533,33 +597,34 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     }
             }
             uint nv = 0;
-            [unroll] for (uint z2 = 0; z2 < MV_MAX_N; ++z2)
+            [unroll] for (uint z2 = 0; z2 < MV_PICK; ++z2)
                 nv += score[z2] > -2.0 && z2 < maxv ? 1u : 0u;
             const uint steps = max(P2.w, 4u);
             const uint nl = steps / 4;
             const float s1 = 3000.0;
             // bit v: the picked view v's previous sample lay in front of its stored surface. The ray starts at a water
-            // point this frame sees, so every view starts in front: a surface within the first step (the base of a
+            // point this frame sees. So every view starts in front: a surface within the first step (the base of a
             // post standing in the water) is found from s = 0.
             uint front = 0xFFFFFFFFu;
-            // bit v: the ray has been inside view v's frustum (P2.x & 16: and has left it since). A frustum is convex: a
-            // ray inside it over one interval only, so a view the ray left never sees it again. All left: done.
+            // bit v: the ray has been inside view v's frustum (P2.x & 16: and has left it since). A frustum is convex:
+            // a ray is inside it over one interval only. So a view the ray left never sees it again. All left: done.
             const bool exits = (P2.x & 16u) != 0;
             uint entered = 0, left = 0;
             const uint all_views = (1u << nv) - 1u;
             // P2.x & 32: each picked view's frustum interval of the ray, exact (clip space is affine in s): samples
-            // outside it are outside the view (as mv_probe would find, without its reads); past the last one the march
+            // outside it are outside the view (as mv_probe would find, without its reads). Past the last one the march
             // ends. Widened by 0.1% + 1 mm against rounding: mv_probe still decides at the borders.
             const bool cull = (P2.x & 32u) != 0;
-            float lo_s[MV_MAX_N], hi_s[MV_MAX_N], in_lo[MV_MAX_N], in_hi[MV_MAX_N];
+            float lo_s[MV_PICK], hi_s[MV_PICK], in_lo[MV_PICK], in_hi[MV_PICK];
             // P2.x & 64 (with & 32): stretches of MV_SPAN samples whose points all lie nearer to a view's camera than
-            // the minimum of the MV_TILE tiles their texels fall in (at most MV_REACH + 1 per axis) are in front of that view's
-            // stored surfaces, as mv_probe would find: no reads. in_lo / in_hi: the frustum interval narrowed by the
-            // same margin (every sample inside is inside the view).
+            // the minimum of the MV_TILE tiles their texels fall in (at most MV_REACH + 1 per axis) are in front of
+            // that view's stored surfaces, as mv_probe would find: no reads. in_lo / in_hi: the frustum interval
+            // narrowed by the same margin (every sample inside is inside the view).
             const bool tiles = cull && (P2.x & 64u) != 0;
-            float skip_to[MV_MAX_N], retry_at[MV_MAX_N], skip_min[MV_MAX_N];
+            float skip_to[MV_PICK], retry_at[MV_PICK], skip_min[MV_PICK];
+            mv_rows vrow[MV_PICK];
             float last_s = 0.0;
-            [unroll] for (uint z3 = 0; z3 < MV_MAX_N; ++z3)
+            [unroll] for (uint z3 = 0; z3 < MV_PICK; ++z3)
             {
                 lo_s[z3] = 0.0;
                 hi_s[z3] = 3.4e38;
@@ -568,6 +633,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 skip_to[z3] = -1.0;
                 skip_min[z3] = 0.0;
                 retry_at[z3] = -1.0;
+                vrow[z3] = mv_rows_of(pick[z3]);
                 if (z3 < nv)
                 {
                     const uint k = pick[z3];
@@ -593,13 +659,13 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 if (cull && s > last_s)
                     break; // past every view's interval: no later sample is inside one
                 // P2.x & 512 with tiles: jump to the first sample some view needs. Views wait for their frustum
-                // interval or the end of a stretch in front (whose samples set its front bit); the rest carry.
+                // interval or the end of a stretch in front (whose samples set its front bit). The rest carry.
                 if (tiles && (P2.x & 512u) != 0)
                 {
                     uint jn = steps;
-                    [loop] for (uint v = 0; v < nv && jn > i; ++v)
+                    [unroll] for (uint v = 0; v < MV_PICK; ++v)
                     {
-                        if ((left >> v & 1u) != 0 || s > hi_s[v])
+                        if (v >= nv || jn <= i || (left >> v & 1u) != 0 || s > hi_s[v])
                             continue; // done with this view
                         const float t = s < lo_s[v] ? lo_s[v] : s <= skip_to[v] ? skip_to[v] : -1.0;
                         jn = t < 0.0 ? i : min(jn, mv_first_after(t, i, steps, nl));
@@ -608,7 +674,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     {
                         if (jn >= steps)
                             break;
-                        [unroll] for (uint v = 0; v < MV_MAX_N; ++v)
+                        [unroll] for (uint v = 0; v < MV_PICK; ++v)
                             if (v < nv && s <= skip_to[v])
                             {
                                 front |= 1u << v;
@@ -621,9 +687,9 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 }
                 ++work.w;
                 uint now_front = 0;
-                [loop] for (uint v = 0; v < nv; ++v)
+                [unroll] for (uint v = 0; v < MV_PICK; ++v)
                 {
-                    if ((left >> v & 1u) != 0)
+                    if (v >= nv || (left >> v & 1u) != 0)
                         continue;
                     if (cull && (s < lo_s[v] || s > hi_s[v]))
                     {
@@ -631,6 +697,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         continue;
                     }
                     const uint k = pick[v];
+                    const mv_rows m = vrow[v];
                     if (tiles)
                     {
                         bool ahead = s <= skip_to[v];
@@ -647,10 +714,10 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                             retry_at[v] = sb;
                             if (j > i && s >= in_lo[v] && sb <= in_hi[v])
                             {
-                                const float2 ua = mv_uv(k, P + R * s), ub = mv_uv(k, P + R * sb);
-                                // Both ends well inside the view (uv in [1e-4, 1 - 1e-4]): the view shrunk so is convex,
-                                // so every sample between is inside it too, as mv_probe finds (the interval alone can
-                                // be off by rounding where a frustum side runs nearly along the ray).
+                                const float2 ua = mv_uv_r(m, P + R * s), ub = mv_uv_r(m, P + R * sb);
+                                // Both ends well inside the view (uv in [1e-4, 1 - 1e-4]): the view shrunk so is
+                                // convex. So every sample between is inside it too, as mv_probe finds (the interval
+                                // alone can be off by rounding where a frustum side runs nearly along the ray).
                                 const bool inside = all(min(ua, ub) > 1e-4) && all(max(ua, ub) < 1.0 - 1e-4);
                                 const uint2 ta = mv_texel_in(ua, hw, hh, f) / MV_TILE,
                                             tb = mv_texel_in(ub, hw, hh, f) / MV_TILE;
@@ -662,7 +729,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                                 if (inside && all(t1 - t0 <= MV_REACH))
                                 {
                                     // r is convex along the ray: its largest value on [s, sb] is at an end.
-                                    const float3 Q = P - meta(4, k).xyz;
+                                    const float3 Q = P - m.cam.xyz;
                                     const float rmax = max(length(Q + R * s), length(Q + R * sb)) * 1.0001;
                                     const float2 ca = mv_texel_coord(ua, hw, hh, f), cb = mv_texel_coord(ub, hw, hh, f);
                                     const uint2 last = (uint2(hw, hh) - 1) / (MV_TILE * sc);
@@ -672,8 +739,8 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                                         [unroll] for (uint tx = 0; tx <= MV_REACH; ++tx)
                                         {
                                             const uint2 t = t0 + uint2(tx, ty);
-                                            // only the box's tiles the stretch's texels can fall in; stop at the first
-                                            // one the stretch is not in front of
+                                            // only the box's tiles the stretch's texels can fall in. Stop at the first
+                                            // one the stretch is not in front of.
                                             if (ok && all(t <= t1) && mv_segment_touches(ca, cb, t, last, float(MV_TILE * sc)))
                                             {
                                                 const uint2 tat = sc == 1u ? mv_tile_at(k, t, N + 1, hw, hh)
@@ -698,7 +765,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                             float rc, dc;
                             uint2 ac;
                             float2 uc;
-                            if (mv_probe(k, P + R * s, hw, hh, f, rc, dc, ac, uc) != 2 && !(rc < dc))
+                            if (mv_probe_r(k, m, P + R * s, hw, hh, f, rc, dc, ac, uc) != 2 && !(rc < dc))
                                 bad = float4(s, rc, dc, skip_min[v]);
                         }
                         if (ahead)
@@ -711,7 +778,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     float r, d;
                     uint2 at;
                     float2 uv;
-                    const uint probe = mv_probe(k, P + R * s, hw, hh, f, r, d, at, uv);
+                    const uint probe = mv_probe_r(k, m, P + R * s, hw, hh, f, r, d, at, uv);
                     ++work.x;
                     if (probe == 0)
                     {
@@ -727,8 +794,8 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         continue;
                     }
                     // Behind view k's stored surface: a hit when the ray crossed it since the last sample (it was in
-                    // front) or now lies within the thickness behind it; else the ray passed behind it (cheap test
-                    // first, before any refinement).
+                    // front) or now lies within the thickness behind it. Otherwise the ray passed behind it
+                    // (cheap test first, before any refinement).
                     if ((front >> v & 1u) == 0 && r - d > P1.z + P1.w * d)
                         continue;
                     float lo = prev_s, hi = s;
@@ -739,7 +806,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         uint2 am;
                         float2 um;
                         ++work.y;
-                        if (mv_probe(k, P + R * mid, hw, hh, f, rm, dm, am, um) == 1 && rm >= dm)
+                        if (mv_probe_r(k, m, P + R * mid, hw, hh, f, rm, dm, am, um) == 1 && rm >= dm)
                             hi = mid;
                         else
                             lo = mid;
@@ -747,13 +814,13 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     float rh, dh;
                     uint2 ah;
                     float2 uh;
-                    if (mv_probe(k, P + R * hi, hw, hh, f, rh, dh, ah, uh) != 1)
+                    if (mv_probe_r(k, m, P + R * hi, hw, hh, f, rh, dh, ah, uh) != 1)
                         continue;
                     const float thick = P1.z + P1.w * dh;
                     if (rh - dh > thick)
                         continue; // the ray passed behind the stored surface: not this view's hit
                     const float3 H = P + R * hi;
-                    const float4 cam = meta(4, k);
+                    const float4 cam = m.cam;
                     const float age = P1.y - meta(6, k).x;
                     const float w_age = saturate(1.0 - (age - P3.x) / max(P3.y, 1e-3));
                     const float w_angle = saturate((dot(normalize(H - cam.xyz), normalize(H - P)) - 0.5) / 0.4);
@@ -775,7 +842,7 @@ void CSMVFill(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         const float rnow = length(H - camn.xyz);
                         ghost = dnow <= 0.0 || dnow > rnow + P1.z + P1.w * rnow ? 1.0 : 0.0;
                     }
-                    // A surface that is gone does not stop the march; nor does a hit of zero weight (at a view's
+                    // A surface that is gone does not stop the march. Neither does a hit of zero weight (at a view's
                     // border, seen at more than 60 deg): the other views, then the next steps, go on. A hit with
                     // weight ends it after this step's views.
                     if (ghost > 0.5)

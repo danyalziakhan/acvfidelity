@@ -1,4 +1,4 @@
-// Our screen-space reflections for every glossy surface. The shaders are in shaders/ssr2.hlsl, based on AMD
+// Our screen-space reflections for every glossy surface. The shaders are in shaders/ssr2.hlsl. They are based on AMD
 // FidelityFX SSSR (MIT license). The passes per frame, after the scene hook's shared ones:
 //   trace (one GGX ray per pixel over the depth pyramid, color from last frame's capture)
 //   -> the shared temporal accumulation -> spatial resolve -> (half scale) depth-aware upsample
@@ -68,7 +68,7 @@ const uint32_t FLAG_FIRST = 1, FLAG_FINAL = 16, FLAG_CHARACTERS = 128, FLAG_NO_C
 
 float g_values[MAT_PARAMS];
 bool g_on = false;      // the pass runs (Strength > 0 once started)
-bool g_started = false; // the game has drawn a while, so values take effect
+bool g_started = false; // the game has drawn a while: values take effect
 
 scene::texture g_trace, g_history[2], g_length[2], g_resolved, g_output;
 

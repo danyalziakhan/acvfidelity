@@ -1,18 +1,15 @@
-// The LOD factor's instruction is the same in every game build from 1.7.0 on, including the
-// Steam build with New Game+:
+// The LOD factor's instruction is the same in every game build from 1.7.0 on, including the Steam build with New Game+:
 //
 //   C7 87 00 75 00 00 | 00 00 80 3F    mov dword ptr [rdi+0x7500], 1.0f
 //   F3 0F 11 87 D4 74 00 00            movss [rdi+0x74D4], xmm0
 //   EB ..                              jmp
 //
-// The same function writes 1.0 to that field a second time, followed by a
-// call instead of the jmp. That branch overwrites the field with the call's
-// result right after. It is left alone.
+// The same function writes 1.0 to that field a second time, followed by a call instead of the jmp. That branch
+// overwrites the field with the call's result right after. It is left alone.
 //
-// The pattern is searched for in the game's executable memory instead of at a
-// fixed address. That way one add-on covers the Steam, Ubisoft Connect and
-// Ubisoft+ builds. In a build where the code differs it finds nothing and
-// changes nothing.
+// The pattern is searched for in the game's executable memory instead of at a fixed address. That way one add-on covers
+// the Steam, Ubisoft Connect and Ubisoft+ builds. In a build where the code differs it finds nothing and changes
+// nothing.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
